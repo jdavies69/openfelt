@@ -9,8 +9,19 @@
 //!   (it enters a pot the chart stays out of); where the chart raises, a limp
 //!   is an Inaccuracy (right hand, weaker way in). `better_action` names the
 //!   chart's choice from [`CHART_CHOICES`] when it differs.
-//! - Preflop facing a raise or limpers, including the big blind's option after
-//!   limps: not graded. The chart covers raise-first-in only.
+//! - Preflop facing exactly one open raise (no limpers before it, no callers or
+//!   further raises after it, the open no larger than
+//!   [`vs_open::MAX_OPEN_BIG_BLINDS`] big blinds, your first action of the
+//!   hand): `Chart`, from the facing-one-raise chart in [`vs_open`]. Fold is
+//!   Fold, Call is Call, and Raise or All-in is a re-raise (the chart choice
+//!   "Raise"); an all-in for no more than the bet is a call. The tier follows
+//!   [`vs_open::grade`]: the chart's choice is Best; folding QQ+ or AK is a
+//!   Blunder; Call and Fold, or Call and Re-raise, confused next to the line
+//!   is an Inaccuracy; re-raising a hand that folds in every spot is a Blunder;
+//!   anything else is Wrong.
+//! - Other preflop spots facing action (limpers, callers, several raises, a
+//!   large or all-in open, a second action): not graded, each with its own
+//!   reason.
 //! - Postflop facing a bet, any number of players: `Estimate`. EV(Fold) = 0 and
 //!   EV(Call) = equity * pot after call - call cost, with equity against the
 //!   modeled ranges. Future betting is ignored. With side pots, the one equity
@@ -32,6 +43,7 @@ use super::{
     grade::{action_label, ActionEv, Grade, GradeOutcome, GradedDecision, Source, CHART_CHOICES},
     live_solver::{self, SolverEvs},
     ranges,
+    vs_open::{self, Response},
 };
 use crate::game::{actions::Action, hand::HandRank, multiway::MultiwayPhase};
 use std::sync::atomic::AtomicBool;
@@ -78,7 +90,10 @@ pub struct TableGrade {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Spot {
     PreflopUnopened(chart::Position),
-    PreflopFacingAction,
+    /// Facing one standard open raise, graded by the vs-open chart.
+    PreflopFacingOpen(vs_open::Spot),
+    /// Any other preflop spot facing action, with the reason it is not graded.
+    PreflopFacingAction(&'static str),
     PostflopFacingBet,
     PostflopNoBet,
 }
@@ -92,7 +107,10 @@ pub fn spot(d: &Decision) -> Spot {
             .any(|(_, action)| !matches!(action, Action::Fold | Action::Check));
         match chart_position(o) {
             Some(position) if !entered => Spot::PreflopUnopened(position),
-            _ => Spot::PreflopFacingAction,
+            _ => match vs_open::facing_open(o) {
+                Ok(spot) => Spot::PreflopFacingOpen(spot),
+                Err(reason) => Spot::PreflopFacingAction(reason),
+            },
         }
     } else if o.call_cost() > 0 {
         Spot::PostflopFacingBet
@@ -111,9 +129,8 @@ pub fn grade_decision(d: &Decision) -> GradeOutcome {
 pub fn quick_grade(d: &Decision) -> Option<GradeOutcome> {
     match spot(d) {
         Spot::PreflopUnopened(position) => Some(chart_grade(d, position)),
-        Spot::PreflopFacingAction => Some(not_graded(
-            "facing a preflop raise or limp; chart covers unopened pots only",
-        )),
+        Spot::PreflopFacingOpen(spot) => Some(vs_open_grade(d, spot)),
+        Spot::PreflopFacingAction(reason) => Some(not_graded(reason)),
         Spot::PostflopFacingBet | Spot::PostflopNoBet => None,
     }
 }
@@ -235,6 +252,33 @@ fn chart_grade(d: &Decision, position: chart::Position) -> GradeOutcome {
         ));
     }
     reasons.push(chart::reason(position, class));
+    graded.reasons = reasons;
+    GradeOutcome::Graded(graded)
+}
+
+/// Chart grade for a decision facing one open raise. See the module docs.
+fn vs_open_grade(d: &Decision, spot: vs_open::Spot) -> GradeOutcome {
+    let o = &d.observation;
+    let class = HandClass::from_cards(o.hole_cards[0], o.hole_cards[1]);
+    let correct = vs_open::response(spot, class);
+    let chosen = Response::from_action(&d.accepted_action, o.wager);
+    let mut graded = GradedDecision::from_chart(vs_open::grade(spot, class, chosen));
+    let best = correct.chart_choice();
+    graded.better_action = (correct != chosen).then(|| best.to_string());
+    let mut reasons = vec![format!("{}.", did(&d.accepted_action))];
+    if graded.better_action.is_some() {
+        let label = if correct == Response::Reraise {
+            "Raise (a re-raise)"
+        } else {
+            best
+        };
+        reasons.push(format!(
+            "Better: {label}, the chart's choice {} against a raise from {}.",
+            spot.hero().at(),
+            spot.opener().phrase()
+        ));
+    }
+    reasons.push(vs_open::reason(spot, class));
     graded.reasons = reasons;
     GradeOutcome::Graded(graded)
 }
@@ -661,29 +705,174 @@ mod tests {
         }
     }
 
+    /// The hero on the button facing `history`, holding `hole`.
+    fn facing(hole: [Card; 2], history: Vec<(SeatId, Action)>, action: Action) -> Decision {
+        let mut observation = preflop(hole, history);
+        observation.wager = 6;
+        observation.pot = 9;
+        decision(observation, action)
+    }
+
+    fn not_graded_reason(d: &Decision) -> String {
+        match grade_decision(d) {
+            GradeOutcome::NotGraded { reason } => reason,
+            GradeOutcome::Graded(g) => panic!("graded {g:?}"),
+        }
+    }
+
     #[test]
-    fn preflop_facing_a_raise_or_limp_is_not_graded() {
+    fn preflop_facing_one_open_uses_the_vs_open_chart() {
+        // The cutoff (seat 5) opens to three big blinds; the hero is on the button.
         let mut history = folds_to_button();
         history[2] = (seat(5), Action::Raise(6));
-        let facing = decision(
-            preflop([c(Ace, Spades), c(Ace, Hearts)], history),
-            Action::Raise(18),
+        let aces = [c(Ace, Spades), c(Ace, Hearts)];
+        let btn_vs_co = vs_open::Spot::new(vs_open::Hero::Btn, chart::Position::Co).unwrap();
+        let reraise = facing(aces, history.clone(), Action::Raise(18));
+        assert_eq!(spot(&reraise), Spot::PreflopFacingOpen(btn_vs_co));
+        let best = graded(grade_decision(&reraise));
+        assert_eq!((best.grade, best.source), (Grade::Best, Source::Chart));
+        assert_eq!(best.better_action, None);
+        // An all-in re-raise is still a re-raise.
+        let shove = graded(grade_decision(&facing(
+            aces,
+            history.clone(),
+            Action::AllIn(200),
+        )));
+        assert_eq!(shove.grade, Grade::Best);
+        // Folding aces is a blunder; calling them is wrong (no neighbour calls).
+        let fold = graded(grade_decision(&facing(aces, history.clone(), Action::Fold)));
+        assert_eq!(fold.grade, Grade::Blunder);
+        assert_eq!(fold.better_action.as_deref(), Some("Raise"));
+        assert_eq!(fold.reasons[0], "Folded.");
+        assert_eq!(
+            fold.reasons[1],
+            "Better: Raise (a re-raise), the chart's choice on the button against a raise from the cutoff."
         );
-        assert_eq!(spot(&facing), Spot::PreflopFacingAction);
-        assert!(matches!(
-            grade_decision(&facing),
-            GradeOutcome::NotGraded { reason } if reason.contains("unopened")
-        ));
-        let mut limped = folds_to_button();
-        limped[2] = (seat(5), Action::Call(2));
-        let limp = decision(
-            preflop([c(Ace, Spades), c(Ace, Hearts)], limped),
+        let call = graded(grade_decision(&facing(
+            aces,
+            history.clone(),
+            Action::Call(6),
+        )));
+        assert_eq!(call.grade, Grade::Wrong);
+        // Seven-deuce offsuit: folding is best, re-raising is a blunder.
+        let trash = [c(Seven, Spades), c(Two, Hearts)];
+        let folded = graded(grade_decision(&facing(
+            trash,
+            history.clone(),
             Action::Fold,
+        )));
+        assert_eq!(
+            (folded.grade, folded.better_action.clone()),
+            (Grade::Best, None)
         );
-        assert!(matches!(
-            quick_grade(&limp),
-            Some(GradeOutcome::NotGraded { .. })
-        ));
+        let bluff = graded(grade_decision(&facing(
+            trash,
+            history.clone(),
+            Action::Raise(18),
+        )));
+        assert_eq!(bluff.grade, Grade::Blunder);
+        assert_eq!(bluff.better_action.as_deref(), Some("Fold"));
+        // Pocket deuces call the cutoff from the button.
+        let deuces = [c(Two, Spades), c(Two, Hearts)];
+        let flat = graded(grade_decision(&facing(
+            deuces,
+            history.clone(),
+            Action::Call(6),
+        )));
+        assert_eq!(flat.grade, Grade::Best);
+        for g in [&best, &shove, &fold, &call, &folded, &bluff, &flat] {
+            assert_eq!(g.source, Source::Chart);
+            if let Some(label) = g.better_action.as_deref() {
+                assert!(CHART_CHOICES.contains(&label));
+            }
+            // Only chip amounts actually bet appear as numbers.
+            for reason in &g.reasons[1..] {
+                assert!(numbers(reason).is_empty(), "{reason}");
+            }
+        }
+        // The big blind facing a small-blind open.
+        let mut history = folds_to_button();
+        history.push((seat(0), Action::Fold));
+        history.push((seat(1), Action::Raise(6)));
+        let mut observation = preflop([c(King, Spades), c(Five, Hearts)], history);
+        observation.actor = seat(2);
+        let bb = decision(observation, Action::Call(4));
+        assert_eq!(
+            spot(&bb),
+            Spot::PreflopFacingOpen(
+                vs_open::Spot::new(vs_open::Hero::Bb, chart::Position::Sb).unwrap()
+            )
+        );
+        assert_eq!(graded(grade_decision(&bb)).grade, Grade::Best);
+    }
+
+    #[test]
+    fn other_preflop_spots_facing_action_are_not_graded_with_a_reason() {
+        let aces = [c(Ace, Spades), c(Ace, Hearts)];
+        let cases: [(Vec<(SeatId, Action)>, &str); 6] = [
+            (
+                vec![
+                    (seat(3), Action::Raise(6)),
+                    (seat(4), Action::Raise(18)),
+                    (seat(5), Action::Fold),
+                ],
+                "more than one raise",
+            ),
+            (
+                vec![
+                    (seat(3), Action::Call(2)),
+                    (seat(4), Action::Fold),
+                    (seat(5), Action::Fold),
+                ],
+                "limpers",
+            ),
+            (
+                vec![
+                    (seat(3), Action::Call(2)),
+                    (seat(4), Action::Raise(8)),
+                    (seat(5), Action::Fold),
+                ],
+                "limpers",
+            ),
+            (
+                vec![
+                    (seat(3), Action::Raise(6)),
+                    (seat(4), Action::Call(6)),
+                    (seat(5), Action::Fold),
+                ],
+                "callers",
+            ),
+            (
+                vec![
+                    (seat(3), Action::Raise(20)),
+                    (seat(4), Action::Fold),
+                    (seat(5), Action::Fold),
+                ],
+                "larger",
+            ),
+            (
+                vec![
+                    (seat(3), Action::AllIn(6)),
+                    (seat(4), Action::Fold),
+                    (seat(5), Action::Fold),
+                ],
+                "all-in",
+            ),
+        ];
+        for (history, expected) in cases {
+            let d = facing(aces, history, Action::Raise(24));
+            assert!(matches!(spot(&d), Spot::PreflopFacingAction(_)));
+            let reason = not_graded_reason(&d);
+            assert!(reason.contains(expected), "{reason}");
+            assert!(numbers(&reason).is_empty(), "{reason}");
+            assert!(headline(&grade_decision(&d), 2).chars().count() <= PANEL_WIDTH);
+        }
+        // The hero limped, then faced a raise: a second action is not graded.
+        let mut history = folds_to_button();
+        history.push((seat(0), Action::Call(2)));
+        history.push((seat(1), Action::Raise(8)));
+        let d = facing(aces, history, Action::Call(8));
+        assert!(not_graded_reason(&d).contains("already entered"));
     }
 
     #[test]
@@ -1106,7 +1295,9 @@ mod tests {
             assert!(line.chars().count() <= PANEL_WIDTH, "{line}");
         }
         for reason in [
-            "facing a preflop raise or limp; chart covers unopened pots only",
+            "you already entered the pot; chart covers first action only",
+            "facing more than one raise; chart covers a single open only",
+            "limpers before you; chart covers a single open raise only",
             "raises are not graded; the estimate cannot value them",
             "no bet to call; only the heads-up river solver grades this",
         ] {

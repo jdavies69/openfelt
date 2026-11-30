@@ -2,12 +2,14 @@
 //! These are reviewed heuristics, not equity, EV, or solver output.
 use super::chart::{self, HandClass};
 use super::facts::{Decision, Feedback, Observation};
+use super::vs_open::{self, Response};
 use crate::bot::draws::detect_draws;
 use crate::game::{
     actions::Action,
     deck::{Card, Rank},
     hand::{evaluate_hand, HandRank},
     multiway::MultiwayPhase,
+    seat::SeatId,
     table::HandParticipation,
 };
 use std::collections::BTreeMap;
@@ -65,13 +67,19 @@ pub fn table_position(o: &Observation) -> TablePosition {
 /// HJ, and three or more is UTG, so tables larger than six use the UTG range
 /// for every early seat).
 pub fn chart_position(o: &Observation) -> Option<chart::Position> {
-    if o.actor == o.button {
+    chart_position_of(o, o.actor)
+}
+
+/// [`chart_position`] for any seat at the table, such as the player who
+/// opened the pot.
+pub fn chart_position_of(o: &Observation, seat: SeatId) -> Option<chart::Position> {
+    if seat == o.button {
         return Some(chart::Position::Btn);
     }
-    if o.actor == o.small_blind {
+    if seat == o.small_blind {
         return Some(chart::Position::Sb);
     }
-    if o.actor == o.big_blind {
+    if seat == o.big_blind {
         return None;
     }
     let active: Vec<_> = o
@@ -81,7 +89,7 @@ pub fn chart_position(o: &Observation) -> Option<chart::Position> {
         .map(|s| s.seat)
         .collect();
     let button_index = active.iter().position(|s| *s == o.button).unwrap_or(0);
-    let actor_index = active.iter().position(|s| *s == o.actor).unwrap_or(0);
+    let actor_index = active.iter().position(|s| *s == seat).unwrap_or(0);
     let distance_to_button = (button_index + active.len() - actor_index) % active.len().max(1);
     Some(match distance_to_button {
         0 => chart::Position::Btn,
@@ -91,9 +99,11 @@ pub fn chart_position(o: &Observation) -> Option<chart::Position> {
     })
 }
 
-/// Starting-hand bands used when the pot is not unopened (facing a raise or
-/// limpers) and for the big blind. Unopened-pot advice reads the baseline chart
-/// in [`chart`] instead, so the coach and the hand-chart drill agree.
+/// Starting-hand bands used for preflop spots neither chart covers (limpers,
+/// several raises, large opens) and for the big blind in an unopened pot.
+/// Unopened-pot advice reads the baseline chart in [`chart`], and a single
+/// standard open reads [`vs_open`], so the coach, the grader and the drills
+/// agree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PreflopBand {
     Fold,
@@ -183,7 +193,10 @@ pub fn feedback(d: &Decision) -> Feedback {
     let raised = has_prior_raise(o);
     let limped = !raised && has_prior_limp(o);
     let action = action_kind(&d.accepted_action);
-    let (assessment, concept, explanation, alternative) = if raised {
+    let facing_open = vs_open::facing_open(o).ok();
+    let (assessment, concept, explanation, alternative) = if let Some(spot) = facing_open {
+        facing_open_feedback(d, spot)
+    } else if raised {
         match (band, action) {
             (PreflopBand::Premium, "raise" | "all-in") => ("reasonable", "Preflop facing a raise", "This hand is in the trainer's strongest starting band. Re-raising can build the pot with a strong holding; stack depth and the raiser's range still matter.".into(), Some("check_call".into())),
             (PreflopBand::Fold | PreflopBand::LateOpen, "fold") => ("reasonable", "Preflop facing a raise", "This hand is outside the trainer's continue range against prior aggression. Folding avoids paying with a hand that is often dominated.".into(), None),
@@ -221,7 +234,9 @@ pub fn feedback(d: &Decision) -> Feedback {
             _ => ("uncertain", "Preflop position-aware opening", format!("Consider raising: {guide} includes this hand among those to open from {position}. It cannot confidently judge your {action} without knowing your opponents."), if o.legal.min_raise_to.is_some(){Some("raise".into())}else{None}),
         }
     };
-    let basis = if !raised && !limped && chart_position(o).is_some() {
+    let basis = if facing_open.is_some() {
+        "OpenFelt baseline chart for facing one standard open raise, six-handed, hundred big blinds; a reviewed teaching baseline, not a computation."
+    } else if !raised && !limped && chart_position(o).is_some() {
         "OpenFelt baseline opening chart for six-handed, hundred big blind, unopened pots; a reviewed teaching baseline, not a computation."
     } else {
         "Agent-reviewed deterministic starting-hand bands; not a numerical strength calculation."
@@ -241,6 +256,75 @@ pub fn feedback(d: &Decision) -> Feedback {
         alternative_action: alternative,
         graded: None,
     }
+}
+
+/// Coaching for a decision facing one standard open, read from the vs-open
+/// chart so it agrees with the grade and the facing-raise drill. The chart's
+/// choice is "reasonable". Continuing with a hand the chart folds, or folding a
+/// hand the chart re-raises, is "reconsider". Folding a hand the chart calls,
+/// and mixing up Call and Re-raise, is "uncertain".
+fn facing_open_feedback(
+    d: &Decision,
+    spot: vs_open::Spot,
+) -> (&'static str, &'static str, String, Option<String>) {
+    let o = &d.observation;
+    let class = HandClass::from_cards(o.hole_cards[0], o.hole_cards[1]);
+    let correct = vs_open::response(spot, class);
+    let chosen = Response::from_action(&d.accepted_action, o.wager);
+    let context = format!(
+        "{} against a raise from {}",
+        spot.hero().at(),
+        spot.opener().phrase()
+    );
+    let reason = vs_open::reason(spot, class);
+    let guide = "the baseline facing-a-raise chart";
+    let alternative = match correct {
+        Response::Fold => alt_fold(o),
+        Response::Call => Some("check_call".into()),
+        Response::Reraise => alt_raise(o).or_else(|| Some("check_call".into())),
+    };
+    let verb = |r: Response| match r {
+        Response::Reraise => "re-raises",
+        Response::Call => "calls",
+        Response::Fold => "folds",
+    };
+    let (assessment, explanation) = if chosen == correct {
+        let doing = match chosen {
+            Response::Reraise => "Re-raising",
+            Response::Call => "Calling",
+            Response::Fold => "Folding",
+        };
+        (
+            "reasonable",
+            format!("{doing} matches {guide} with this hand {context}. {reason}"),
+        )
+    } else if correct == Response::Fold {
+        (
+            "reconsider",
+            format!("Consider folding: {guide} folds this hand {context}. {reason}"),
+        )
+    } else if chosen == Response::Fold && correct == Response::Reraise {
+        (
+            "reconsider",
+            format!("Consider re-raising: {guide} re-raises this hand {context}. {reason}"),
+        )
+    } else {
+        (
+            "uncertain",
+            format!(
+                "{} {} this hand {context}, though reads on the opener can change that. {reason}",
+                capitalize(guide),
+                verb(correct)
+            ),
+        )
+    };
+    let alternative = if chosen == correct { None } else { alternative };
+    (
+        assessment,
+        "Preflop facing a raise",
+        explanation,
+        alternative,
+    )
 }
 
 fn capitalize(text: &str) -> String {
@@ -539,6 +623,86 @@ mod tests {
         }
         d.observation.actor = SeatId::new(2).unwrap();
         assert_eq!(chart_position(&d.observation), None);
+    }
+    #[test]
+    fn facing_one_open_coaching_agrees_with_the_vs_open_chart() {
+        use crate::trainer::provider::validate_feedback;
+        use vs_open::{Hero, Spot};
+        let mut d = decision();
+        let o = &mut d.observation;
+        o.button = SeatId::new(0).unwrap();
+        o.small_blind = SeatId::new(1).unwrap();
+        o.big_blind = SeatId::new(2).unwrap();
+        o.big_blind_chips = 2;
+        o.legal.can_fold = true;
+        o.legal.min_raise_to = Some(12);
+        // Preflop acting order: UTG, HJ, CO, BTN, SB, BB.
+        let order = [3u8, 4, 5, 0, 1, 2];
+        let seat_of = |index: usize| SeatId::new(order[index]).unwrap();
+        for spot in Spot::all() {
+            let opener = spot.opener() as usize;
+            let hero = spot.hero() as usize + 1;
+            let mut history: Vec<_> = (0..opener).map(|i| (seat_of(i), Action::Fold)).collect();
+            history.push((seat_of(opener), Action::Raise(6)));
+            history.extend((opener + 1..hero).map(|i| (seat_of(i), Action::Fold)));
+            d.observation.history = history;
+            d.observation.actor = seat_of(hero);
+            d.observation.wager = 6;
+            assert_eq!(vs_open::facing_open(&d.observation), Ok(spot));
+            for class in HandClass::all() {
+                let suit = |first: bool| match (class.kind, first) {
+                    (chart::HandKind::Suited, _) | (_, true) => Suit::Spades,
+                    _ => Suit::Hearts,
+                };
+                d.observation.hole_cards = vec![
+                    Card::new(class.hi, suit(true)),
+                    Card::new(class.lo, suit(false)),
+                ];
+                let correct = vs_open::response(spot, class);
+                for (action, chosen) in [
+                    (Action::Raise(18), Response::Reraise),
+                    (Action::Call(6), Response::Call),
+                    (Action::Fold, Response::Fold),
+                ] {
+                    d.accepted_action = action;
+                    let f = feedback(&d);
+                    let expected = if chosen == correct {
+                        "reasonable"
+                    } else if correct == Response::Fold
+                        || (chosen == Response::Fold && correct == Response::Reraise)
+                    {
+                        "reconsider"
+                    } else {
+                        "uncertain"
+                    };
+                    assert_eq!(
+                        f.assessment,
+                        expected,
+                        "{class} {chosen:?} {}",
+                        spot.title()
+                    );
+                    assert_eq!(f.concept, "Preflop facing a raise");
+                    assert_eq!(f.alternative_action.is_none(), chosen == correct);
+                    assert!(validate_feedback(&f, &d).is_ok(), "{}", f.explanation);
+                }
+            }
+        }
+        // A large open falls back to the older band rule, unchanged.
+        let hero = Hero::Btn as usize + 1;
+        d.observation.history = vec![(seat_of(0), Action::Raise(30))];
+        d.observation
+            .history
+            .extend((1..hero).map(|i| (seat_of(i), Action::Fold)));
+        d.observation.actor = seat_of(hero);
+        assert!(vs_open::facing_open(&d.observation).is_err());
+        d.observation.hole_cards = vec![
+            Card::new(Rank::Seven, Suit::Clubs),
+            Card::new(Rank::Two, Suit::Diamonds),
+        ];
+        d.accepted_action = Action::Call(30);
+        let f = feedback(&d);
+        assert_eq!(f.assessment, "reconsider");
+        assert!(f.explanation.contains("weakest band"));
     }
     #[test]
     fn postflop_guidance_uses_made_hand_draw_and_price_without_invented_numbers() {

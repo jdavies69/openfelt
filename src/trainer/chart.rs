@@ -170,7 +170,8 @@ impl HandClass {
         }
     }
 
-    fn index(self) -> usize {
+    /// Position of this class in grid order, `0..169`.
+    pub(super) fn index(self) -> usize {
         let (row, col) = self.cell();
         row * 13 + col
     }
@@ -423,7 +424,7 @@ fn expand(token: &str) -> Result<Vec<HandClass>, String> {
     })
 }
 
-fn expand_list(list: &str) -> Result<Vec<HandClass>, String> {
+pub(super) fn expand_list(list: &str) -> Result<Vec<HandClass>, String> {
     let mut out = Vec::new();
     for token in list.split_whitespace() {
         out.extend(expand(token)?);
@@ -562,7 +563,8 @@ pub fn grade(position: Position, class: HandClass, chosen: Category) -> Grade {
     Grade::Wrong
 }
 
-fn grid(cell: impl Fn(HandClass) -> char, highlight: Option<HandClass>) -> Vec<String> {
+/// A 13x13 grid of one glyph per class, the given hand bracketed.
+pub(super) fn grid(cell: impl Fn(HandClass) -> char, highlight: Option<HandClass>) -> Vec<String> {
     let mut lines = Vec::with_capacity(14);
     let mut header = String::from("  ");
     for rank in GRID_RANKS {

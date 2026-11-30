@@ -1,0 +1,65 @@
+# OpenFelt baseline, not solver output.
+#
+# Facing one open raise ("vs open"): six-handed, 100 big blinds deep, one
+# player has raised first in to a standard size (about 2.5 to 3 big blinds),
+# everyone between the opener and you has folded, and nobody else is in.
+# Authored in-repo from general six-handed defending conventions and reviewed
+# for monotonicity; it is a teaching baseline, not the result of a computation.
+#
+# Each line is "<your seat> vs <opener group> <field>: <hands>".
+#   continue: every hand that plays on (re-raise or call)
+#   reraise:  the subset that re-raises (3-bets); the rest of continue calls
+# Every hand not listed under continue is Fold. Re-raise hands must also be
+# listed under continue; tests enforce this.
+#
+# Opener groups (to keep the data small, the two earliest seats share one
+# range): EP = under the gun or hijack, CO = cutoff, BTN = button, SB = small
+# blind. A seat only faces openers that act before it.
+#
+# Conventions this data follows:
+#   * Tighter against early-position opens, wider against late ones. For each
+#     of your seats, the continue range against a later opener contains the
+#     continue range against an earlier one.
+#   * The big blind defends widest, mostly by calling: it already has one big
+#     blind in the pot and closes the action.
+#   * The small blind mostly re-raises or folds and calls rarely, because the
+#     big blind still acts behind it and it plays the flop out of position.
+#   * Suited wheel aces (A5s, A4s and so on) are the usual re-raise bluffs.
+#
+# Token syntax is the same as chart_data.txt (77+, A2s+, KQo, JJ).
+
+# Hands that re-raise in every spot. Folding one is graded a Blunder.
+PREMIUM: QQ+ AKs AKo
+
+HJ vs EP continue: 77+ ATs+ A5s KJs+ QJs JTs T9s AQo+
+HJ vs EP reraise: QQ+ AKs AKo A5s
+
+CO vs EP continue: 66+ ATs+ A5s A4s KJs+ QJs JTs T9s 98s AQo+
+CO vs EP reraise: QQ+ AQs+ AKo A5s A4s
+
+BTN vs EP continue: 55+ ATs+ A5s A4s KTs+ QTs+ JTs T9s 98s 87s AJo+ KQo
+BTN vs EP reraise: QQ+ AQs+ AKo A5s A4s
+
+BTN vs CO continue: 22+ A8s+ A5s A4s A3s K9s+ Q9s+ J9s+ T8s+ 98s 87s 76s 65s AJo+ KQo
+BTN vs CO reraise: JJ+ AJs+ KQs AQo+ A5s A4s
+
+SB vs EP continue: 77+ ATs+ A5s KJs+ QJs JTs AQo+
+SB vs EP reraise: TT+ AQs+ KQs A5s AQo+
+
+SB vs CO continue: 66+ A9s+ A5s A4s KTs+ QTs+ JTs T9s 98s AJo+ KQo
+SB vs CO reraise: 99+ ATs+ A5s A4s KJs+ QJs AJo+ KQo
+
+SB vs BTN continue: 44+ A2s+ K9s+ Q9s+ J9s+ T9s 98s 87s 76s ATo+ KJo+ QJo
+SB vs BTN reraise: 88+ A9s+ A5s A4s A3s A2s KTs+ QTs+ JTs ATo+ KJo+
+
+BB vs EP continue: 22+ A2s+ K9s+ Q9s+ J9s+ T8s+ 97s+ 86s+ 76s 65s 54s ATo+ KJo+ QJo
+BB vs EP reraise: QQ+ AQs+ AKo A5s A4s
+
+BB vs CO continue: 22+ A2s+ K6s+ Q8s+ J8s+ T7s+ 96s+ 85s+ 75s+ 64s+ 53s+ 43s A8o+ KTo+ QTo+ JTo T9o
+BB vs CO reraise: JJ+ AQs+ KQs A5s A4s AQo+
+
+BB vs BTN continue: 22+ A2s+ K2s+ Q2s+ J4s+ T6s+ 95s+ 84s+ 74s+ 63s+ 53s+ 43s A2o+ K8o+ Q8o+ J8o+ T8o+ 97o+ 87o 76o 65o
+BB vs BTN reraise: TT+ AJs+ KQs A5s A4s A3s AQo+
+
+BB vs SB continue: 22+ A2s+ K2s+ Q2s+ J3s+ T5s+ 95s+ 84s+ 74s+ 63s+ 52s+ 42s+ 32s A2o+ K5o+ Q7o+ J7o+ T7o+ 97o+ 86o+ 75o+ 65o 54o
+BB vs SB reraise: 99+ ATs+ KJs+ QJs A5s A4s A3s A2s AJo+ KQo

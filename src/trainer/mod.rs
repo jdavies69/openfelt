@@ -26,6 +26,7 @@ pub mod table_grades;
 pub mod table_ui;
 pub mod tui;
 pub mod update;
+pub mod vs_open;
 
 use crate::game::{
     actions::Action,
