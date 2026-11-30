@@ -418,6 +418,22 @@ pub fn placement_levels(answers: &[PlacementAnswer]) -> BTreeMap<Subskill, u8> {
     levels
 }
 
+/// The subskill a graded table decision gives evidence for. Shared by the
+/// grader (table checks) and Learn mode (drill checks) so both agree.
+pub fn subskill_for_decision(
+    observation: &crate::trainer::facts::Observation,
+    source: crate::trainer::grade::Source,
+) -> Subskill {
+    use crate::game::multiway::MultiwayPhase;
+    use crate::trainer::grade::Source;
+    match (observation.phase, source) {
+        (MultiwayPhase::Preflop, _) | (_, Source::Chart) => Subskill::StartingHands,
+        (_, Source::Estimate) => Subskill::PotOddsAndEquity,
+        (MultiwayPhase::River, Source::Solver) => Subskill::ValueAndBluffs,
+        (_, Source::Solver) => Subskill::BoardsAndRanges,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
