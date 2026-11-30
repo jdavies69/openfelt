@@ -126,6 +126,11 @@ pub fn action_label(action: &crate::game::actions::Action) -> String {
     }
 }
 
+/// True for a graded outcome whose source is the solver.
+pub fn is_solver(outcome: Option<&GradeOutcome>) -> bool {
+    matches!(outcome, Some(GradeOutcome::Graded(g)) if g.source == Source::Solver)
+}
+
 /// Answer choices for preflop chart-graded spots, which have no per-action EVs.
 /// A chart grade stores one of these in `better_action` (or none when the
 /// player's choice was already best).

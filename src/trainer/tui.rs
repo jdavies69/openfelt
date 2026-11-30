@@ -29,11 +29,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+type SolverOutcome = Result<(Feedback, super::grade::GradedDecision), String>;
 struct PendingSolver {
     hand_id: u64,
     revision: u64,
     cancel: Arc<AtomicBool>,
-    result: Receiver<Result<Feedback, String>>,
+    result: Receiver<SolverOutcome>,
 }
 static LIVE_SOLVER_GATE: Mutex<()> = Mutex::new(());
 impl PendingSolver {
@@ -50,7 +51,7 @@ impl PendingSolver {
             let response = if worker_cancel.load(Ordering::Relaxed) {
                 Err("Solver cancelled".into())
             } else {
-                live_solver::solve_decision(&decision, &worker_cancel)
+                super::grader::solver_grade(&decision, &worker_cancel)
             };
             let _ = sender.send(response);
         });
@@ -61,7 +62,7 @@ impl PendingSolver {
             result,
         }
     }
-    fn poll(&self) -> Option<Result<Feedback, String>> {
+    fn poll(&self) -> Option<SolverOutcome> {
         match self.result.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Empty) => None,
@@ -202,6 +203,7 @@ struct Ui {
     replay: Option<super::replay_ui::ReplayUi>,
     learn: Option<super::learn_ui::LearnUi>,
     solver: Option<super::solver_ui::SolverUi>,
+    grading: super::table_grades::Grading,
     saved_progress: Vec<u8>,
     settings: Option<SettingsEditor>,
     credential_test: Option<CredentialTest>,
@@ -246,6 +248,7 @@ pub fn run(
         replay: None,
         learn: None,
         solver: None,
+        grading: Default::default(),
         saved_progress: Vec::new(),
         settings: first_run.then(|| settings_editor(ui_settings_placeholder())),
         credential_test: None,
@@ -331,6 +334,14 @@ pub fn run(
             } else {
                 solver_index += 1;
             }
+        }
+        let graded = ui.grading.poll(&mut ui.session, &store);
+        if graded.redraw {
+            redraw = true;
+            ui.review_changed = true;
+        }
+        if let Some(status) = graded.status {
+            ui.status = status;
         }
         let size = terminal.size()?;
         if last_size != Some(size) {
@@ -890,7 +901,8 @@ pub fn run(
                 Ok(d) => {
                     let decision = d.clone();
                     ui.retire_current_pending();
-                    let f = local_feedback(&decision);
+                    let mut f = local_feedback(&decision);
+                    ui.grading.begin(&decision, &mut f);
                     ui.progress.decisions += 1;
                     ui.progress.note_review(&f.concept, &f.assessment);
                     *ui.progress.concepts.entry(f.concept.clone()).or_default() += 1;
@@ -901,9 +913,21 @@ pub fn run(
                             "Decision accepted · hand paused · Enter continues · ? details".into();
                     }
                     ui.refresh_practice(&store);
+                    if let Some(status) = ui.grading.apply_quick(&decision, &mut ui.session, &store)
+                    {
+                        ui.status = status;
+                    }
                     ui.baseline_feedback = Some(f.clone());
                     ui.feedback = Some(f);
-                    ui.begin_solver_feedback(decision);
+                    let (hand_id, revision) =
+                        (decision.observation.hand_id, decision.observation.revision);
+                    let solving = ui.begin_solver_feedback(decision);
+                    if let Some(status) = ui
+                        .grading
+                        .set_awaiting_solver(hand_id, revision, solving, &store)
+                    {
+                        ui.status = status;
+                    }
                     if ui.cloud_enabled {
                         ui.request(&store);
                     }
@@ -919,6 +943,10 @@ pub fn run(
                         } else {
                             "Playing · review after the hand".into()
                         };
+                        // Play pace shows only the grade headline, as status.
+                        if let Some(headline) = ui.grading.headline(hand_id, revision) {
+                            ui.status = format!("Last decision: {headline}");
+                        }
                         next_bot = Instant::now() + Duration::from_millis(450);
                     }
                 }
@@ -951,6 +979,7 @@ fn apply_saved_settings(
     let was_solver_enabled = ui.session.settings.solver_feedback;
     if reset_session {
         ui.session = Session::new(settings)?;
+        ui.grading = Default::default();
     } else {
         ui.session.settings = settings;
     }
@@ -1103,15 +1132,32 @@ impl Ui {
         &mut self,
         hand_id: u64,
         revision: u64,
-        result: Result<Feedback, String>,
+        result: SolverOutcome,
         store: &Store,
     ) -> bool {
         let current = self.session.coaching.as_ref().is_some_and(|decision| {
             decision.observation.hand_id == hand_id && decision.observation.revision == revision
         });
+        let graded = result
+            .as_ref()
+            .ok()
+            .filter(|(feedback, _)| feedback.hand_id == hand_id && feedback.revision == revision)
+            .map(|(_, graded)| graded.clone());
+        let grade_status = self.grading.solver_result(
+            hand_id,
+            revision,
+            graded.filter(|_| self.session.settings.solver_feedback),
+            &mut self.session,
+            store,
+        );
+        self.review_changed = true;
+        if let Some(status) = grade_status {
+            self.status = status;
+        }
         if !self.session.settings.solver_feedback {
             return false;
         }
+        let result = result.map(|(feedback, _)| feedback);
         if let Ok(feedback) = &result {
             if feedback.hand_id != hand_id || feedback.revision != revision {
                 return false;
@@ -1470,6 +1516,7 @@ fn expanded_review_copy(ui: &Ui, decision: &super::facts::Decision) -> String {
             .map(|feedback| normalize_paragraph(&feedback.concept))
             .unwrap_or_else(|| "General decision review".into()),
     );
+    body.push_str(&expanded_grade_copy(ui, decision));
     if ui.session.settings.solver_feedback {
         body.push_str("\n\nSOLVER ANALYSIS — MODELED RANGES\n");
         if ui.solver_feedback {
@@ -1524,6 +1571,57 @@ fn expanded_review_copy(ui: &Ui, decision: &super::facts::Decision) -> String {
         decision.facts.contestable_pot_after_call,
         decision.facts.assumptions[0],
     ));
+    body
+}
+
+/// The `?` view of the grade: every reason, each action's value with its
+/// source, and the versions the numbers came from.
+fn expanded_grade_copy(ui: &Ui, decision: &super::facts::Decision) -> String {
+    let o = &decision.observation;
+    let Some(record) = ui.grading.record(o.hand_id, o.revision) else {
+        return String::new();
+    };
+    let mut body = String::from("\n\nGRADE\n");
+    match &record.outcome {
+        None => body.push_str("Grading..."),
+        Some(outcome) => {
+            body.push_str(&super::grader::headline(outcome, o.big_blind_chips));
+            if let super::grade::GradeOutcome::Graded(graded) = outcome {
+                for reason in &graded.reasons {
+                    body.push('\n');
+                    body.push_str(reason);
+                }
+                if !graded.per_action_ev.is_empty() {
+                    body.push_str(&format!("\nAction values ({}):", graded.source.label()));
+                    for action in &graded.per_action_ev {
+                        body.push_str(&format!(
+                            "\n  {}: {:+.1} chips",
+                            action.action, action.ev_chips
+                        ));
+                    }
+                }
+                body.push_str(&format!(
+                    "\nThresholds {}{}.",
+                    graded.threshold_version,
+                    graded
+                        .range_model_version
+                        .as_deref()
+                        .map(|v| format!(" · ranges {v}"))
+                        .unwrap_or_default()
+                ));
+            }
+        }
+    }
+    for line in super::grader::panel_lines(None, record.equity.as_ref(), o.big_blind_chips)
+        .into_iter()
+        .skip(1)
+    {
+        body.push('\n');
+        body.push_str(&line);
+    }
+    if record.equity.is_some() {
+        body.push_str("\nEquity is your pot share at showdown against modeled ranges, ties split, with no more betting. The ranges are a teaching heuristic fitted to public actions, not a solved strategy.");
+    }
     body
 }
 
@@ -1769,6 +1867,14 @@ fn draw(frame: &mut ratatui::Frame, ui: &Ui) {
         ui.session.settings.coaching == CoachingMode::Off,
     );
     let active_coaching = active_coaching_label(ui);
+    // The grade panel is on in Learn pace and off in Play pace, where the
+    // grade headline arrives as a brief status line instead.
+    let grade_lines = match &ui.session.coaching {
+        Some(decision) if ui.session.settings.practice_pace == PracticePace::Learn && !ui.help => {
+            ui.grading.panel_lines(decision)
+        }
+        _ => Vec::new(),
+    };
     super::table_ui::render(
         frame,
         &super::table_ui::TableRenderState {
@@ -1785,6 +1891,7 @@ fn draw(frame: &mut ratatui::Frame, ui: &Ui) {
             review_tone,
             guidance_source,
             active_coaching: &active_coaching,
+            grade_lines: &grade_lines,
         },
     );
 
@@ -2046,6 +2153,7 @@ mod tests {
             replay: None,
             learn: None,
             solver: None,
+            grading: Default::default(),
             saved_progress: vec![],
             settings: None,
             credential_test: None,
@@ -2319,6 +2427,90 @@ mod tests {
         );
     }
 
+    /// Submits a seeded preflop decision through the grading path and waits
+    /// for the equity worker.
+    fn graded_ui(pace: PracticePace, store: &Store) -> (Ui, super::super::facts::Decision) {
+        let mut ui = ui(6);
+        ui.session.settings.practice_pace = pace;
+        while ui.session.view().to_act != Some(hero()) {
+            ui.session.step_bot().unwrap();
+        }
+        let decision = ui.session.submit(Action::Fold).unwrap().clone();
+        let mut feedback = local_feedback(&decision);
+        ui.grading.begin(&decision, &mut feedback);
+        ui.grading.apply_quick(&decision, &mut ui.session, store);
+        ui.feedback = Some(feedback);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while ui
+            .grading
+            .record(decision.observation.hand_id, decision.observation.revision)
+            .is_some_and(|record| !record.equity_done)
+        {
+            ui.grading.poll(&mut ui.session, store);
+            assert!(Instant::now() < deadline, "grade worker timed out");
+            thread::sleep(Duration::from_millis(5));
+        }
+        (ui, decision)
+    }
+
+    #[test]
+    fn learn_pace_shows_the_grade_panel_at_eighty_by_thirty() {
+        let root = std::env::temp_dir().join(format!(
+            "openfelt-grade-panel-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let store = Store { root: root.clone() };
+        let (ui, decision) = graded_ui(PracticePace::Learn, &store);
+        let lines = ui.grading.panel_lines(&decision);
+        assert!(lines.len() >= 2, "{lines:?}");
+        assert!(
+            lines[0].contains("Chart · OpenFelt baseline") || lines[0].starts_with("Not graded"),
+            "{lines:?}"
+        );
+        assert!(lines[1].starts_with("Estimate: you win"), "{lines:?}");
+        let screen = rendered(&ui, 80, 30);
+        let rows = screen.chars().collect::<Vec<_>>();
+        let rows = rows
+            .chunks(80)
+            .map(|row| row.iter().collect::<String>())
+            .collect::<Vec<_>>();
+        for line in &lines {
+            assert!(
+                line.chars().count() <= super::super::grader::PANEL_WIDTH,
+                "{line}"
+            );
+            let shown = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                rows.iter().any(|row| row
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .contains(&shown)),
+                "{line:?} not on screen:\n{}",
+                rows.join("\n")
+            );
+        }
+        // The seats keep their stage: the table header and the hero box show.
+        assert!(screen.contains("you D") || screen.contains("you "));
+        assert!(screen.contains("Enter continue"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn play_pace_hides_the_equity_panel() {
+        let root = std::env::temp_dir().join(format!(
+            "openfelt-grade-play-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let store = Store { root: root.clone() };
+        let (ui, _) = graded_ui(PracticePace::Play, &store);
+        let screen = rendered(&ui, 80, 30);
+        assert!(!screen.contains("Estimate: you win"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn stale_solver_result_cannot_replace_current_coaching() {
         let mut ui = ui(2);
@@ -2339,7 +2531,15 @@ mod tests {
         assert!(!ui.accept_solver_result(
             decision.observation.hand_id,
             decision.observation.revision + 1,
-            Ok(stale),
+            Ok((
+                stale,
+                super::super::grade::GradedDecision::from_ev_loss(
+                    super::super::grade::Source::Solver,
+                    0.0,
+                    10
+                )
+                .unwrap()
+            )),
             &store
         ));
         assert!(!ui.solver_feedback);

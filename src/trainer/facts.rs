@@ -193,6 +193,10 @@ pub struct Feedback {
     pub assumptions: Vec<String>,
     pub evidence_basis: String,
     pub alternative_action: Option<String>,
+    /// Five-tier grade attached by the local grader, possibly after the
+    /// decision was first saved. Absent in older records and from providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graded: Option<super::grade::GradeOutcome>,
 }
 pub fn local_feedback(d: &Decision) -> Feedback {
     super::coaching::feedback(d)

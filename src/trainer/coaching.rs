@@ -239,6 +239,7 @@ pub fn feedback(d: &Decision) -> Feedback {
         ],
         evidence_basis: "heuristic".into(),
         alternative_action: alternative,
+        graded: None,
     }
 }
 
@@ -370,6 +371,7 @@ fn postflop_feedback(d: &Decision) -> Feedback {
         ],
         evidence_basis: "heuristic".into(),
         alternative_action: alternative,
+        graded: None,
     }
 }
 

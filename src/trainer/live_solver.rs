@@ -2,6 +2,7 @@
 //! The only private card input is the acting player's own two cards.
 
 use super::facts::{Decision, Feedback, Observation, PublicAction};
+use super::grade::{self, ActionEv};
 use super::ranges::{ranges, LiveRanges};
 use crate::game::{
     actions::Action as GameAction,
@@ -387,7 +388,30 @@ fn action_label(action: Action) -> String {
     }
 }
 
+/// Structured action values for the hero's actual holding at the solved node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolverEvs {
+    /// Every available action, labeled with [`grade::action_label`] wording
+    /// for the table action it stands for, and its EV in chips.
+    pub actions: Vec<ActionEv>,
+    /// Index of the accepted action in `actions`.
+    pub chosen: usize,
+    /// Index of the highest-EV action in `actions`.
+    pub best: usize,
+    /// Range model version the solve used.
+    pub range_model_version: String,
+}
+
 pub fn solve_decision(d: &Decision, cancelled: &AtomicBool) -> Result<Feedback, String> {
+    solve_decision_graded(d, cancelled).map(|(feedback, _)| feedback)
+}
+
+/// One solve that returns both the existing feedback and the per-action EVs
+/// the grader needs. The feedback is identical to [`solve_decision`].
+pub fn solve_decision_graded(
+    d: &Decision,
+    cancelled: &AtomicBool,
+) -> Result<(Feedback, SolverEvs), String> {
     eligibility(d)?;
     if cancelled.load(Ordering::Relaxed) {
         return Err("Solver review cancelled".into());
@@ -396,11 +420,36 @@ pub fn solve_decision(d: &Decision, cancelled: &AtomicBool) -> Result<Feedback, 
     solve_with_ranges(d, live_ranges, cancelled)
 }
 
+/// Canonical table label for a solver action at the hero's decision. The
+/// accepted action keeps its own label; an all-in that does not commit the
+/// hero's whole stack (the opponent is shorter) is the bet or raise it is.
+fn table_label(d: &Decision, accepted: Action, action: Action) -> String {
+    if action == accepted {
+        return grade::action_label(&d.accepted_action);
+    }
+    let o = &d.observation;
+    let hero_total = o.own().stack.saturating_add(o.own().street_contribution);
+    let chips = |v: i32| u32::try_from(v).unwrap_or(0);
+    let game = match action {
+        Action::Fold => GameAction::Fold,
+        Action::Check => GameAction::Check,
+        Action::Call => GameAction::Call(o.call_cost()),
+        Action::Bet(v) => GameAction::Bet(chips(v)),
+        Action::Raise(v) => GameAction::Raise(chips(v)),
+        Action::AllIn(v) if chips(v) >= hero_total => GameAction::AllIn(hero_total),
+        Action::AllIn(v) if o.wager == 0 => GameAction::Bet(chips(v)),
+        Action::AllIn(v) => GameAction::Raise(chips(v)),
+        other => return format!("{other:?}"),
+    };
+    grade::action_label(&game)
+}
+
 fn solve_with_ranges(
     d: &Decision,
     live_ranges: LiveRanges,
     cancelled: &AtomicBool,
-) -> Result<Feedback, String> {
+) -> Result<(Feedback, SolverEvs), String> {
+    let range_model_version = live_ranges.model_version.clone();
     let started = Instant::now();
     let ctx = context(d, live_ranges)?;
     let pool = ThreadPoolBuilder::new()
@@ -534,7 +583,23 @@ fn solve_with_ranges(
     } else {
         None
     };
-    Ok(Feedback {
+    let structured = SolverEvs {
+        actions: actions
+            .iter()
+            .enumerate()
+            .map(|(i, action)| ActionEv {
+                action: table_label(d, ctx.accepted, *action),
+                ev_chips: evs[i * hand_count + hero_index] as f64,
+            })
+            .collect(),
+        chosen: selected,
+        best: best_index,
+        range_model_version,
+    };
+    if structured.actions.iter().any(|a| !a.ev_chips.is_finite()) {
+        return Err("Nonfinite action value".into());
+    }
+    let feedback = Feedback {
         version: 1, hand_id: d.observation.hand_id, revision: d.observation.revision,
         assessment: assessment.into(),
         explanation: format!("Under these modeled ranges, {} has {:.1} chips of action EV, {:.1} below the best available modeled action ({}). The whole-tree exploitability is {:.2} chips after {} iterations; this is a model estimate, not a per-hand error bound.",
@@ -545,7 +610,9 @@ fn solve_with_ranges(
             target, MAX_ITERATIONS, MAX_DURATION.as_secs(), MAX_MEMORY_BYTES / 1024 / 1024
         )]).collect(),
         evidence_basis: "solver".into(), alternative_action: alternative,
-    })
+        graded: None,
+    };
+    Ok((feedback, structured))
 }
 
 #[cfg(test)]
@@ -640,6 +707,23 @@ mod tests {
         }
         let result = solve_with_ranges(&decision, inferred, &AtomicBool::new(false));
         assert!(result.is_ok(), "seed {seed}: {result:?}");
-        assert_eq!(result.unwrap().evidence_basis, "solver");
+        let (feedback, evs) = result.unwrap();
+        assert_eq!(feedback.evidence_basis, "solver");
+        assert_eq!(
+            evs.actions[evs.chosen].action,
+            grade::action_label(&decision.accepted_action)
+        );
+        // The structured values are the same numbers the feedback states.
+        let own = evs.actions[evs.chosen].ev_chips;
+        let best = &evs.actions[evs.best];
+        assert!(evs.actions.iter().all(|a| a.ev_chips <= best.ev_chips));
+        assert!(feedback.explanation.contains(&format!(
+            "has {own:.1} chips of action EV, {:.1} below",
+            (best.ev_chips - own).max(0.0)
+        )));
+        assert_eq!(
+            evs.range_model_version,
+            crate::trainer::ranges::RANGE_MODEL_VERSION
+        );
     }
 }
