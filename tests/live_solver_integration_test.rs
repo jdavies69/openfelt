@@ -234,5 +234,5 @@ fn ip_exact_bet_after_public_check_produces_solver_feedback() {
     assert!(feedback
         .assumptions
         .iter()
-        .any(|line| line.contains("public-action-heuristic-v1")));
+        .any(|line| line.contains(ranges::RANGE_MODEL_VERSION)));
 }

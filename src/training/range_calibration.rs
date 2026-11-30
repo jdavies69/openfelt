@@ -33,6 +33,7 @@ use crate::protocol::{project_hand, HandId, ProjectionAudience, ProjectionKind, 
 use crate::trainer::{
     facts::{Observation, PublicAction, PublicSeat},
     policy::{Opponent, PolicySettings},
+    range_table::{self, FitCounts},
     ranges::{opponent_combos, OpponentCombos, COMBO_MODEL_VERSION},
     storage::Settings,
 };
@@ -154,7 +155,7 @@ pub struct Sample {
     pub line: u64,
     /// The seat's most recent action on a completed street.
     pub last_completed: Option<ActionClass>,
-    /// The seat's most recent action on the current street, which the model ignores.
+    /// The seat's most recent action on the current street (read by models v2 and later).
     pub current_street: Option<ActionClass>,
     pub true_bucket: u8,
     /// Number of combinations the model weighs (board and observer cards removed).
@@ -165,7 +166,7 @@ pub struct Sample {
     pub bucket_mass: [f32; MAX_BUCKETS],
     /// Number of combinations per bucket.
     pub bucket_combos: [u16; MAX_BUCKETS],
-    /// Line including the seat's actions on the current street, which the model ignores.
+    /// Line including the seat's actions on the current street.
     pub full_line: u64,
 }
 
@@ -602,21 +603,20 @@ pub fn describe_line(key: u64) -> String {
 
 pub const STREETS: [&str; 4] = ["preflop", "flop", "turn", "river"];
 
-/// Simulates one seeded hand and scores the model at every decision.
-pub fn simulate_hand(
+/// Deals seeded hand `hand_index` and seeds one bot per seat.
+fn deal(
     config: &CalibrationConfig,
     hand_index: u64,
-) -> Result<(Vec<Sample>, u64), String> {
+) -> Result<(MultiwayHand, Vec<Opponent>), String> {
     let hand_seed = mix(config.seed, hand_index);
     let table = TableSize::new(config.seats).map_err(|error| error.to_string())?;
     let button = SeatId::new((hand_index % u64::from(config.seats)) as u8)
         .map_err(|_| "Invalid button".to_string())?;
     let chips = crate::game::state::BIG_BLIND * config.starting_stack_bb;
     let stacks = table.seats().map(|seat| (seat, chips)).collect::<Vec<_>>();
-    let mut hand =
-        MultiwayHand::new_seeded_with_forced_posts(table, button, &stacks, &[], hand_seed)
-            .map_err(|error| error.to_string())?;
-    let mut bots = table
+    let hand = MultiwayHand::new_seeded_with_forced_posts(table, button, &stacks, &[], hand_seed)
+        .map_err(|error| error.to_string())?;
+    let bots = table
         .seats()
         .map(|seat| {
             Opponent::new(
@@ -625,6 +625,15 @@ pub fn simulate_hand(
             )
         })
         .collect::<Vec<_>>();
+    Ok((hand, bots))
+}
+
+/// Simulates one seeded hand and scores the model at every decision.
+pub fn simulate_hand(
+    config: &CalibrationConfig,
+    hand_index: u64,
+) -> Result<(Vec<Sample>, u64), String> {
+    let (mut hand, mut bots) = deal(config, hand_index)?;
     let hand_id = hand_index + 1;
     let mut samples = Vec::new();
     let mut buckets = BucketTable::new();
@@ -746,6 +755,110 @@ pub fn simulate(config: &CalibrationConfig) -> Result<(Vec<Sample>, u64), String
 }
 
 // ---------------------------------------------------------------------------
+// Fit
+// ---------------------------------------------------------------------------
+
+/// Plays one seeded hand and counts, for every bot action, the actor's true
+/// hand class (on the board visible at that street) against the action's
+/// betting situation, as [`range_table::seat_actions`] derives it from public
+/// data. Returns the counts and the number of bot decisions.
+pub fn fit_hand(config: &CalibrationConfig, hand_index: u64) -> Result<(FitCounts, u64), String> {
+    let (mut hand, mut bots) = deal(config, hand_index)?;
+    let hand_id = hand_index + 1;
+    // Public frame (seats, blinds, button) captured before any card is shown.
+    let spectator = project_hand(&hand, HandId(hand_id), ProjectionAudience::Spectator)
+        .map_err(|_| "Invalid spectator projection".to_string())?;
+    let first_actor = hand.to_act.ok_or("No first actor")?;
+    let mut frame = public_model_input(
+        &spectator,
+        &[],
+        first_actor,
+        &hand.seat(first_actor).hole_cards,
+    )?;
+    let mut decisions = 0;
+    while matches!(
+        hand.phase,
+        MultiwayPhase::Preflop | MultiwayPhase::Flop | MultiwayPhase::Turn | MultiwayPhase::River
+    ) {
+        let Some(actor) = hand.to_act else {
+            break;
+        };
+        if decisions >= MAX_ACTIONS_PER_HAND as u64 {
+            return Err("Simulated hand exceeded the action limit".into());
+        }
+        let observation = bot_observation(&hand, hand_id, actor)?;
+        let action = bots[actor.index()].choose(&observation);
+        hand.apply_command(SeatCommand::new(actor, action))
+            .map_err(|error| error.to_string())?;
+        decisions += 1;
+    }
+    frame.public_history = hand
+        .action_history
+        .iter()
+        .map(|record| PublicAction {
+            phase: record.phase,
+            seat: record.seat,
+            action: record.action,
+            wager_after: record.wager_after,
+        })
+        .collect();
+    let mut counts = FitCounts::default();
+    for seat in hand.occupied_seats() {
+        let cards = hand.seat(seat).hole_cards.clone();
+        let cards = [cards[0], cards[1]];
+        for action in range_table::seat_actions(&frame, seat) {
+            let visible = range_table::visible_cards(action.street).min(hand.board.len());
+            let class = range_table::hand_class(cards, &hand.board[..visible]);
+            counts.add(action.situation, class, action.action);
+        }
+    }
+    Ok((counts, decisions))
+}
+
+/// Fits the range table on every hand in `config`. Deterministic: hands are
+/// merged in index order.
+pub fn fit(config: &CalibrationConfig) -> Result<(FitCounts, u64), String> {
+    let results = (0..config.hands)
+        .into_par_iter()
+        .map(|index| fit_hand(config, index))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut counts = FitCounts::default();
+    let mut decisions = 0;
+    for (hand_counts, hand_decisions) in results {
+        counts.merge(&hand_counts);
+        decisions += hand_decisions;
+    }
+    Ok((counts, decisions))
+}
+
+/// The committed data file: provenance header plus the counts.
+pub fn render_fit(config: &CalibrationConfig, counts: &FitCounts, decisions: u64) -> String {
+    let opponents = &config.opponents;
+    counts.render(&[
+        "OpenFelt range model: bot action counts by hand class and betting situation.".into(),
+        "Generated; do not edit by hand. Reproduce with:".into(),
+        format!(
+            "cargo run --release --locked --bin range_calibration -- --fit --hands {} --seed {} > src/trainer/range_table_data.txt",
+            config.hands, config.seed
+        ),
+        format!(
+            "{} seats, {}bb, opponents {:?}/{:?}/{:?} (aggression {}, bluff {}, mistake {}); {} hands, {} bot decisions.",
+            config.seats,
+            config.starting_stack_bb,
+            opponents.profile,
+            opponents.style,
+            opponents.difficulty,
+            opponents.aggression,
+            opponents.bluff_rate,
+            opponents.mistake_rate,
+            config.hands,
+            decisions
+        ),
+        "Classes and situations are defined in src/trainer/range_table.rs.".into(),
+    ])
+}
+
+// ---------------------------------------------------------------------------
 // Report
 // ---------------------------------------------------------------------------
 
@@ -842,6 +955,9 @@ pub struct RangeCalibrationReport {
     pub by_current_street_action: Vec<SliceRow>,
     pub calibration: Vec<CalibrationTable>,
     pub largest_gaps: Vec<GapCell>,
+    /// The same, grouped by the seat's action already taken on the current street.
+    #[serde(default)]
+    pub largest_gaps_current_street: Vec<GapCell>,
     pub held_out_reference: Vec<ReferenceRow>,
     pub notes: Vec<String>,
 }
@@ -1081,6 +1197,54 @@ impl FittedTable {
     }
 }
 
+/// Calibration tables (postflop) and the largest bucket gaps for samples
+/// grouped by street and `key`.
+fn sliced_calibration(
+    samples: &[Sample],
+    title: &str,
+    key: impl Fn(&Sample) -> Option<ActionClass>,
+) -> (Vec<CalibrationTable>, Vec<GapCell>) {
+    let mut slice_sums: BTreeMap<(u8, Option<ActionClass>), BucketSums> = BTreeMap::new();
+    for sample in samples {
+        slice_sums
+            .entry((sample.street, key(sample)))
+            .or_insert_with(BucketSums::new)
+            .add(sample);
+    }
+    let mut tables = Vec::new();
+    let mut gaps = Vec::new();
+    for ((street, slice), sums) in &slice_sums {
+        if *street > 0 {
+            tables.push(calibration_table(
+                *street,
+                &format!("{title}: {}", ActionClass::label(*slice)),
+                sums,
+            ));
+        }
+        if sums.count < MIN_CELL_SAMPLES {
+            continue;
+        }
+        let (predicted, observed, _) = sums.means();
+        for (class, label) in bucket_labels(*street).iter().enumerate() {
+            gaps.push(GapCell {
+                street: STREETS[*street as usize].into(),
+                slice: ActionClass::label(*slice).into(),
+                bucket: (*label).into(),
+                samples: sums.count,
+                predicted: predicted[class],
+                observed: observed[class],
+            });
+        }
+    }
+    gaps.sort_by(|left, right| {
+        (right.predicted - right.observed)
+            .abs()
+            .total_cmp(&(left.predicted - left.observed).abs())
+    });
+    gaps.truncate(12);
+    (tables, gaps)
+}
+
 /// Builds the full report from simulated samples.
 pub fn build_report(
     config: &CalibrationConfig,
@@ -1120,47 +1284,16 @@ pub fn build_report(
         calibration.push(calibration_table(street, "all", &sums));
     }
 
-    // Calibration within the slices the model conditions on.
-    let mut slice_sums: BTreeMap<(u8, Option<ActionClass>), BucketSums> = BTreeMap::new();
-    for sample in samples {
-        slice_sums
-            .entry((sample.street, sample.last_completed))
-            .or_insert_with(BucketSums::new)
-            .add(sample);
-    }
-    let mut largest_gaps = Vec::new();
-    for ((street, slice), sums) in &slice_sums {
-        if *street > 0 {
-            calibration.push(calibration_table(
-                *street,
-                &format!(
-                    "last completed-street action: {}",
-                    ActionClass::label(*slice)
-                ),
-                sums,
-            ));
-        }
-        if sums.count < MIN_CELL_SAMPLES {
-            continue;
-        }
-        let (predicted, observed, _) = sums.means();
-        for (class, label) in bucket_labels(*street).iter().enumerate() {
-            largest_gaps.push(GapCell {
-                street: STREETS[*street as usize].into(),
-                slice: ActionClass::label(*slice).into(),
-                bucket: (*label).into(),
-                samples: sums.count,
-                predicted: predicted[class],
-                observed: observed[class],
-            });
-        }
-    }
-    largest_gaps.sort_by(|left, right| {
-        (right.predicted - right.observed)
-            .abs()
-            .total_cmp(&(left.predicted - left.observed).abs())
-    });
-    largest_gaps.truncate(12);
+    // Calibration within slices by the seat's last completed-street action and
+    // by its action already taken on the current street.
+    let (completed_tables, largest_gaps) =
+        sliced_calibration(samples, "last completed-street action", |s| {
+            s.last_completed
+        });
+    let (current_tables, largest_gaps_current_street) =
+        sliced_calibration(samples, "current-street action", |s| s.current_street);
+    calibration.extend(completed_tables);
+    calibration.extend(current_tables);
 
     // Held-out reference: fit on even hands, score on odd hands.
     let train = || samples.iter().filter(|sample| sample.hand_index % 2 == 0);
@@ -1215,6 +1348,7 @@ pub fn build_report(
         by_current_street_action: slice_rows(samples, |sample| sample.current_street),
         calibration,
         largest_gaps,
+        largest_gaps_current_street,
         held_out_reference,
         notes: vec![
             "One sample is one live seat modeled at one decision by another seat, using only public data and the deciding seat's own cards for card removal.".into(),
@@ -1276,7 +1410,7 @@ pub fn render_markdown(report: &RangeCalibrationReport) -> String {
             &report.by_last_completed_action,
         ),
         (
-            "By the seat's action already taken on the current street (ignored by the model)",
+            "By the seat's action already taken on the current street",
             &report.by_current_street_action,
         ),
     ] {
@@ -1305,12 +1439,17 @@ pub fn render_markdown(report: &RangeCalibrationReport) -> String {
             estimate_cell(&row.multiplier_with_current_street)
         ));
     }
-    out.push_str("\nLargest bucket gaps (street x last completed-street action, at least 400 samples):\n\n| Street | Slice | Bucket | Samples | Predicted | Observed |\n|---|---|---|---:|---:|---:|\n");
-    for cell in &report.largest_gaps {
-        out.push_str(&format!(
-            "| {} | {} | {} | {} | {:.3} | {:.3} |\n",
-            cell.street, cell.slice, cell.bucket, cell.samples, cell.predicted, cell.observed
-        ));
+    for (title, cells) in [
+        ("last completed-street action", &report.largest_gaps),
+        ("current-street action", &report.largest_gaps_current_street),
+    ] {
+        out.push_str(&format!("\nLargest bucket gaps (street x {title}, at least 400 samples):\n\n| Street | Slice | Bucket | Samples | Predicted | Observed |\n|---|---|---|---:|---:|---:|\n"));
+        for cell in cells {
+            out.push_str(&format!(
+                "| {} | {} | {} | {} | {:.3} | {:.3} |\n",
+                cell.street, cell.slice, cell.bucket, cell.samples, cell.predicted, cell.observed
+            ));
+        }
     }
     for table in &report.calibration {
         out.push_str(&format!(
@@ -1578,6 +1717,21 @@ mod tests {
             serde_json::to_string(&other).unwrap()
         );
         assert!(render_markdown(&first).contains("Bits over uniform"));
+    }
+
+    #[test]
+    fn fit_is_deterministic_and_counts_every_bot_action() {
+        let config = CalibrationConfig::trainer_default(40, 3);
+        let (counts, decisions) = fit(&config).unwrap();
+        let (again, _) = fit(&config).unwrap();
+        assert_eq!(counts, again);
+        let counted: u64 = counts.cells.values().flat_map(|cell| cell.iter()).sum();
+        assert_eq!(counted, decisions);
+        let text = render_fit(&config, &counts, decisions);
+        assert!(text.contains("--fit --hands 40 --seed 3"));
+        assert_eq!(FitCounts::parse(&text).unwrap(), counts);
+        let (other, _) = fit(&CalibrationConfig::trainer_default(40, 4)).unwrap();
+        assert_ne!(counts, other);
     }
 
     /// Plays a seeded hand to a postflop decision with at least two live seats.
