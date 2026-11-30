@@ -1617,7 +1617,7 @@ fn expanded_grade_copy(ui: &Ui, decision: &super::facts::Decision) -> String {
         body.push_str(&line);
     }
     if record.equity.is_some() {
-        body.push_str("\nEquity is your pot share at showdown against modeled ranges, ties split, with no more betting. The ranges are a teaching heuristic fitted to public actions, not a solved strategy.");
+        body.push_str("\nEquity is your pot share at showdown against modeled ranges, ties split, with no more betting. The ranges are fitted to how the default bots act with each kind of hand, from public actions only; they are not a solved strategy.");
     }
     body
 }
