@@ -10,6 +10,7 @@
 use super::{
     chart::{self, Category, HandClass, HandKind, Position, WarmupCategory},
     grade::{Grade, GradedDecision},
+    skills::{Check, CheckKind, SkillMap, Subskill},
     storage::{DrillProgress, Progress},
 };
 use crate::game::deck::{Card, Suit};
@@ -43,8 +44,28 @@ impl DrillTopic {
             Self::CallingPrices => "calling prices",
             Self::ValueBetting => "value betting",
             Self::HandChart => "hand chart",
-            Self::HandChartWarmup => "hand chart warm-up",
+            Self::HandChartWarmup => "hand chart (warm-up)",
         }
+    }
+
+    /// Every topic, in the order shown by `--stats`.
+    pub const ALL: [DrillTopic; 6] = [
+        Self::StartingHands,
+        Self::Position,
+        Self::CallingPrices,
+        Self::ValueBetting,
+        Self::HandChart,
+        Self::HandChartWarmup,
+    ];
+
+    /// Key under which drill totals are stored in `progress.json`.
+    pub fn progress_key(self) -> String {
+        format!("{self:?}").to_ascii_lowercase()
+    }
+
+    /// The topic stored under a `progress.json` key, if any.
+    pub fn from_progress_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.progress_key() == key)
     }
 
     /// True for topics whose questions are generated from the chart.
@@ -161,8 +182,30 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// One card as drill text, using "T" for ten so prompts match the chart grid.
+pub fn card_text(card: Card) -> String {
+    format!("{}{}", chart::rank_char(card.rank), card.suit.symbol())
+}
+
 fn hand_text(cards: [Card; 2]) -> String {
-    format!("{}{}", cards[0], cards[1])
+    format!("{}{}", card_text(cards[0]), card_text(cards[1]))
+}
+
+/// Human-readable name for a drill progress key, such as "hand chart (warm-up)"
+/// for `handchartwarmup`. Unknown keys are returned unchanged.
+pub fn topic_name(key: &str) -> String {
+    DrillTopic::from_progress_key(key).map_or_else(|| key.to_string(), |t| t.title().to_string())
+}
+
+/// Stable skill-check id for a generated chart question: seat (or warm-up),
+/// hand class and the set's seed.
+pub fn chart_check_id(spot: ChartSpot, seed: u64) -> String {
+    match spot {
+        ChartSpot::Seat { position, .. } => {
+            format!("chart:{}:{}:{seed}", position.short(), spot.class())
+        }
+        ChartSpot::Warmup { .. } => format!("chart:warmup:{}:{seed}", spot.class()),
+    }
 }
 
 fn seat_question(position: Position, cards: [Card; 2]) -> Question {
@@ -177,8 +220,8 @@ fn seat_question(position: Position, cards: [Card; 2]) -> Question {
         prompt: format!(
             "Position: {}, nobody has entered the pot\n   {} {}",
             position.name(),
-            cards[0],
-            cards[1]
+            card_text(cards[0]),
+            card_text(cards[1])
         )
         .into(),
         choices: SEAT_CHOICES,
@@ -202,7 +245,12 @@ fn warmup_question(cards: [Card; 2]) -> Question {
         .position(|c| *c == correct)
         .unwrap_or(3);
     Question {
-        prompt: format!("Warm-up chart, any seat\n   {} {}", cards[0], cards[1]).into(),
+        prompt: format!(
+            "Warm-up chart, any seat\n   {} {}",
+            card_text(cards[0]),
+            card_text(cards[1])
+        )
+        .into(),
         choices: WARMUP_CHOICES,
         accepted: &ACCEPT_ONE[index],
         explanation: format!(
@@ -302,10 +350,7 @@ pub fn selected(topic: DrillTopic, seed: u64, count: usize) -> Vec<Question> {
     all
 }
 pub fn record(progress: &mut Progress, topic: DrillTopic, answers: &[bool]) {
-    let p = progress
-        .drills
-        .entry(format!("{:?}", topic).to_ascii_lowercase())
-        .or_default();
+    let p = progress.drills.entry(topic.progress_key()).or_default();
     p.attempts += answers.len() as u64;
     p.correct += answers.iter().filter(|a| **a).count() as u64;
     p.completed_sets += 1;
@@ -352,8 +397,11 @@ pub fn recommendation_with(
             let pct = p.correct * 100 / p.attempts.max(1);
             (pct < 75).then(|| {
                 format!(
-                    "Practice {topic}: {}/{} reviewed answers were accepted across {} completed sets.",
-                    p.correct, p.attempts, p.completed_sets
+                    "Practice {}: {}/{} reviewed answers were accepted across {} completed sets.",
+                    topic_name(topic),
+                    p.correct,
+                    p.attempts,
+                    p.completed_sets
                 )
             })
         })
@@ -361,9 +409,8 @@ pub fn recommendation_with(
 
 fn drill_for(concept: &str) -> Option<(&'static str, &'static str)> {
     match concept {
-        "Preflop position-aware opening" | "Preflop after limpers" => {
-            Some(("position", "position"))
-        }
+        "Preflop position-aware opening" => Some(("hand-chart", "hand chart")),
+        "Preflop after limpers" => Some(("position", "position")),
         "Preflop facing a raise" => Some(("starting-hands", "starting hands")),
         "Postflop calling price" => Some(("calling-prices", "calling prices")),
         "Postflop: betting purpose" | "Postflop: value betting" => {
@@ -378,7 +425,8 @@ fn drill_for(concept: &str) -> Option<(&'static str, &'static str)> {
 /// claim that the archived alternative is uniquely correct.
 pub fn topic_for_concept(concept: &str) -> Option<DrillTopic> {
     match concept {
-        "Preflop position-aware opening" | "Preflop after limpers" => Some(DrillTopic::Position),
+        "Preflop position-aware opening" => Some(DrillTopic::HandChart),
+        "Preflop after limpers" => Some(DrillTopic::Position),
         "Preflop facing a raise" => Some(DrillTopic::StartingHands),
         "Postflop calling price" => Some(DrillTopic::CallingPrices),
         "Postflop: betting purpose" | "Postflop: value betting" | "Heads-up river action EV" => {
@@ -388,12 +436,17 @@ pub fn topic_for_concept(concept: &str) -> Option<DrillTopic> {
     }
 }
 
+/// Runs one drill set on a line-based terminal. For generated chart topics,
+/// each answer is also recorded in `skills` as a `StartingHands` drill check on
+/// day `today`, followed by `shown_answer` because the reply reveals the chart.
 pub fn run<R: BufRead, W: Write>(
     topic: DrillTopic,
     seed: u64,
     input: &mut R,
     out: &mut W,
     progress: &mut Progress,
+    mut skills: Option<&mut SkillMap>,
+    today: u32,
 ) -> Result<(), String> {
     let basis = match topic {
         DrillTopic::HandChart => format!(
@@ -439,6 +492,16 @@ pub fn run<R: BufRead, W: Write>(
             grade: None,
         });
         results.push(answer.accepted);
+        if let (Some(spot), Some(map)) = (q.spot, skills.as_deref_mut()) {
+            map.record(Check {
+                subskill: Subskill::StartingHands,
+                id: chart_check_id(spot, seed),
+                correct: answer.accepted,
+                day: today,
+                kind: CheckKind::Drill,
+            });
+            map.shown_answer(Subskill::StartingHands, today);
+        }
         if q.spot.is_some() {
             if let Some(g) = answer.grade {
                 writeln!(out, "{}", GradedDecision::from_chart(g).headline(0))
@@ -527,6 +590,8 @@ mod tests {
             &mut std::io::Cursor::new(b"1\n1\n1\n"),
             &mut output,
             &mut p,
+            None,
+            0,
         )
         .unwrap();
         assert_eq!(p.decisions, 0);
@@ -547,7 +612,9 @@ mod tests {
             3,
             &mut std::io::Cursor::new(b"1\n"),
             &mut out,
-            &mut p
+            &mut p,
+            None,
+            0
         )
         .is_err());
         assert!(p.drills.is_empty());
@@ -620,14 +687,57 @@ mod tests {
         let mut p = Progress::default();
         let mut output = Vec::new();
         let input = "2\n".repeat(10);
+        let mut skills = SkillMap::default();
         run(
             DrillTopic::HandChart,
             11,
             &mut std::io::Cursor::new(input.into_bytes()),
             &mut output,
             &mut p,
+            Some(&mut skills),
+            500,
         )
         .unwrap();
+        assert_eq!(
+            skills
+                .state(Subskill::StartingHands)
+                .unwrap()
+                .last_shown_day,
+            Some(500)
+        );
+        // A set answered entirely correctly keeps every distinct id as
+        // evidence. All answers fall on the day the answer was shown, so the
+        // level does not rise yet.
+        let set = generate(DrillTopic::HandChart, 11, 10);
+        let correct_input: String = set
+            .iter()
+            .map(|q| format!("{}\n", q.accepted[0] + 1))
+            .collect();
+        let mut skills = SkillMap::default();
+        run(
+            DrillTopic::HandChart,
+            11,
+            &mut std::io::Cursor::new(correct_input.into_bytes()),
+            &mut Vec::new(),
+            &mut Progress::default(),
+            Some(&mut skills),
+            500,
+        )
+        .unwrap();
+        let state = skills.state(Subskill::StartingHands).unwrap();
+        let expected = set
+            .iter()
+            .map(|q| chart_check_id(q.spot.unwrap(), 11))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(skills.level(Subskill::StartingHands), 0);
+        assert_eq!(
+            state
+                .correct_since_change
+                .iter()
+                .map(|c| c.id.clone())
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected
+        );
         let dp = p.drills.get("handchart").unwrap();
         assert_eq!(dp.attempts, 10);
         assert_eq!(dp.completed_sets, 1);
@@ -645,9 +755,65 @@ mod tests {
             &mut std::io::Cursor::new("4\n".repeat(10).into_bytes()),
             &mut Vec::new(),
             &mut warm,
+            None,
+            0,
         )
         .unwrap();
         assert_eq!(warm.drills["handchartwarmup"].attempts, 10);
+    }
+    #[test]
+    fn chart_prompts_use_t_for_ten_like_the_grid() {
+        let ten = Card::new(crate::game::deck::Rank::Ten, Suit::Spades);
+        assert!(card_text(ten).starts_with('T'));
+        let mut saw_ten = false;
+        for topic in [DrillTopic::HandChart, DrillTopic::HandChartWarmup] {
+            for q in generate(topic, 3, 400) {
+                assert!(!q.prompt.contains("10"), "{}", q.prompt);
+                assert!(!q.explanation.contains("10"), "{}", q.explanation);
+                saw_ten |= q.prompt.contains('T');
+            }
+        }
+        assert!(saw_ten);
+        let q = seat_question(
+            Position::Btn,
+            [ten, Card::new(crate::game::deck::Rank::Ace, Suit::Spades)],
+        );
+        assert!(q.prompt.contains("T♠\u{FE0E} A♠\u{FE0E}"));
+        assert!(q.explanation.starts_with("T♠\u{FE0E}A♠\u{FE0E}"));
+    }
+    #[test]
+    fn preflop_opening_routes_to_hand_chart_and_names_are_readable() {
+        assert_eq!(
+            topic_for_concept("Preflop position-aware opening"),
+            Some(DrillTopic::HandChart)
+        );
+        assert_eq!(
+            topic_for_concept("Preflop after limpers"),
+            Some(DrillTopic::Position)
+        );
+        let mut p = Progress::default();
+        for _ in 0..3 {
+            p.note_review("Preflop position-aware opening", "reconsider");
+        }
+        let text = recommendation(&p).unwrap();
+        assert!(text.contains("Practice hand chart:"), "{text}");
+        assert!(text.contains("openfelt --drill hand-chart."), "{text}");
+        assert_eq!(topic_name("handchartwarmup"), "hand chart (warm-up)");
+        assert_eq!(topic_name("callingprices"), "calling prices");
+        assert_eq!(topic_name("legacy"), "legacy");
+        let mut weak = Progress::default();
+        record(&mut weak, DrillTopic::HandChartWarmup, &[false; 6]);
+        let text = recommendation(&weak).unwrap();
+        assert!(
+            text.starts_with("Practice hand chart (warm-up): 0/6"),
+            "{text}"
+        );
+        for topic in DrillTopic::ALL {
+            assert_eq!(
+                DrillTopic::from_progress_key(&topic.progress_key()),
+                Some(topic)
+            );
+        }
     }
     #[test]
     fn repeated_reconsiderations_and_bookmarks_recommend_with_evidence() {

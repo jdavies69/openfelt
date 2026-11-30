@@ -6,10 +6,12 @@ pub mod equity;
 pub mod evaluation;
 pub mod facts;
 pub mod grade;
+pub mod learn_ui;
 pub mod live_solver;
 #[cfg(target_os = "macos")]
 pub mod macos_credentials;
 pub mod policy;
+pub mod progress_ui;
 pub mod provider;
 pub mod ranges;
 pub mod replay;

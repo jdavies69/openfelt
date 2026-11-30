@@ -200,6 +200,7 @@ struct Ui {
     replay_snapshots: Vec<Vec<u8>>,
     review_changed: bool,
     replay: Option<super::replay_ui::ReplayUi>,
+    learn: Option<super::learn_ui::LearnUi>,
     solver: Option<super::solver_ui::SolverUi>,
     saved_progress: Vec<u8>,
     settings: Option<SettingsEditor>,
@@ -243,6 +244,7 @@ pub fn run(
         replay_snapshots: Vec::new(),
         review_changed: false,
         replay: None,
+        learn: None,
         solver: None,
         saved_progress: Vec::new(),
         settings: first_run.then(|| settings_editor(ui_settings_placeholder())),
@@ -660,8 +662,23 @@ pub fn run(
             }
             continue;
         }
+        if let Some(mut learn) = ui.learn.take() {
+            if learn.key(key.code, &store) {
+                ui.status = "Returned to table".into();
+            } else {
+                ui.learn = Some(learn);
+            }
+            continue;
+        }
         if code == KeyCode::Char('s') {
             ui.settings = Some(settings_editor(ui.session.settings.clone()));
+            continue;
+        }
+        if code == KeyCode::Char('l') && replay_available(&ui) {
+            match super::learn_ui::LearnUi::open(&store) {
+                Ok(learn) => ui.learn = Some(learn),
+                Err(e) => ui.status = e,
+            }
             continue;
         }
         if matches!(code, KeyCode::Char('v' | 'r')) && replay_available(&ui) {
@@ -1519,6 +1536,10 @@ fn draw(frame: &mut ratatui::Frame, ui: &Ui) {
         replay.draw(frame);
         return;
     }
+    if let Some(learn) = &ui.learn {
+        learn.draw(frame);
+        return;
+    }
     let area = frame.area();
     let base = Style::default()
         .fg(Color::Rgb(224, 232, 224))
@@ -1623,7 +1644,7 @@ fn draw(frame: &mut ratatui::Frame, ui: &Ui) {
     let p = ui.session.view();
     let bb = f64::from(ui.session.settings.big_blind);
     let (title, body) = if ui.help {
-        (" HOW TO PLAY ","F folds · C checks or calls · R opens bet/raise TO entry in chips.\nEnter submits an amount; arrows adjust by one chip. A asks for all-in confirmation.\nLearn pauses after each decision: Enter continues, ? expands teaching. Play continues to hand end.\nBetween hands: R or V reviews saved decisions; B tops up; W withdraws; Enter deals.\nIn replay: arrows browse; B bookmarks; O shows outcome; Esc returns.\nRun openfelt --drill <topic> for a short offline practice set.\nG opens local river solver practice; Esc returns to the table.\nS opens settings. A saved cloud provider stays selected across launches; Local or Off stops requests.\nBetween hands, Updates can check for a release; it never installs by itself.\nBots use reviewed heuristic ranges, style, and difficulty—not solver strategies.\nSettings and private learning history live in your local OpenFelt data folder.\nQ quits at any time. No timer acts for you.".into())
+        (" HOW TO PLAY ","F folds · C checks or calls · R opens bet/raise TO entry in chips.\nEnter submits an amount; arrows adjust by one chip. A asks for all-in confirmation.\nLearn pauses after each decision: Enter continues, ? expands teaching. Play continues to hand end.\nBetween hands: R or V reviews saved decisions; L opens Learn; B tops up; W withdraws.\nIn replay: arrows browse; B bookmarks; O shows outcome; Esc returns.\nRun openfelt --drill <topic> for a short offline practice set.\nG opens local river solver practice; Esc returns to the table.\nS opens settings. A saved cloud provider stays selected across launches; Local or Off stops requests.\nBetween hands, Updates can check for a release; it never installs by itself.\nBots use reviewed heuristic ranges, style, and difficulty—not solver strategies.\nSettings and private learning history live in your local OpenFelt data folder.\nQ quits at any time. No timer acts for you.".into())
     } else if matches!(ui.input, Input::AllIn) {
         (
             " CONFIRM ALL-IN ",
@@ -1677,7 +1698,7 @@ fn draw(frame: &mut ratatui::Frame, ui: &Ui) {
             .as_ref()
             .map(|note| format!("\n{note}"))
             .unwrap_or_default();
-        (" HAND COMPLETE ",format!("{}\nSession profit: {:+} chips (excludes top-ups and withdrawals).\nProgress: {} completed hands · {} decisions reviewed.\nR or V review decisions and mistakes · Enter next hand · B top up · W withdraw{practice}",ui.session.result_summary().unwrap_or_else(|| "Hand settled".into()),ui.session.session_profit,ui.progress.hands,ui.progress.decisions))
+        (" HAND COMPLETE ",format!("{}\nSession profit: {:+} chips (excludes top-ups and withdrawals).\nProgress: {} completed hands · {} decisions reviewed.\nR or V review decisions · L learn · Enter next hand · B top up · W withdraw{practice}",ui.session.result_summary().unwrap_or_else(|| "Hand settled".into()),ui.session.session_profit,ui.progress.hands,ui.progress.decisions))
     } else if p.to_act == Some(hero()) {
         (
             " YOUR NEXT DECISION ",
@@ -2023,6 +2044,7 @@ mod tests {
             replay_snapshots: Vec::new(),
             review_changed: false,
             replay: None,
+            learn: None,
             solver: None,
             saved_progress: vec![],
             settings: None,
@@ -2544,6 +2566,19 @@ mod tests {
         }
         assert!(ui.session.finished());
         assert!(replay_available(&ui));
+    }
+    #[test]
+    fn learn_screen_replaces_the_table_while_open() {
+        let mut ui = ui(2);
+        ui.learn = Some(super::super::learn_ui::LearnUi::with(
+            Default::default(),
+            Default::default(),
+            20_000,
+        ));
+        let screen = rendered(&ui, 80, 30);
+        assert!(screen.contains("Five quick questions to find your level."));
+        ui.learn = None;
+        assert!(!rendered(&ui, 80, 30).contains("Five quick questions"));
     }
     #[test]
     fn coaching_and_deep_view_keep_continuation_visible() {

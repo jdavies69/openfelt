@@ -48,6 +48,7 @@ openfelt
 | Enter | Submit an amount, continue after teaching, or deal the next hand |
 | ? | Expand teaching details, or show help outside the coaching pause |
 | V / R | Between hands: browse saved hands and review decisions |
+| L | Between hands: open Learn (spaced review of your graded mistakes, placement, progress) |
 | S | Open settings; press ? for help on the selected setting |
 | B | Between hands: rebuy/top up to 100BB |
 | W | Between hands: withdraw chips with confirmation |
@@ -75,6 +76,14 @@ openfelt --stats
 `--drill hand-chart` deals ten hands, each with a seat (UTG, hijack, cutoff, button or small blind) in an unopened six-handed pot at 100 big blinds. Type `1` (raise, and keep playing if re-raised), `2` (raise if no one has raised yet) or `3` (fold), then Enter. The reply shows the chart answer, a chart grade, one sentence of reason, and the 13x13 chart with your hand in brackets. The chart is the **OpenFelt baseline, not solver output**: an in-repo opening chart authored from general opening conventions (about 15% of hands raised under the gun, 19% hijack, 27% cutoff, 45% button and 39% small blind). The local coach reads the same chart for unopened-pot preflop decisions. `--drill hand-chart-warmup` uses a simplified warm-up chart instead: pairs and suited hands only, ignoring position, with four answers (playable; playable to an extent; playable until the first raise; unplayable, check/fold only). Hands in both chart drills are drawn evenly across the chart's cells, so pairs and suited hands come up more often than at a real table.
 
 The other four drill topics each draw three questions from a larger local set, explain every answer, accept listed defensible alternatives, and persist attempts and accepted answers separately from ordinary hand/concept exposure. A recommendation appears after at least two completed sets, after three local "reconsider" assessments of the same supported concept, or from a bookmarked decision whose saved concept maps to a drill. One uncertain decision is not treated as a weakness. These exercises teach reviewed categorical rules rather than universal strategy.
+
+### Learn mode
+
+Press **L** between hands. Learn re-asks decisions you made at the table that were graded **Inaccuracy or worse**, using the saved pre-decision view: your cards, the board, the pot, the price to call and the public actions so far. Opponents' cards are never stored, so they never appear. Press a number to answer. Spots graded by the solver or the equity estimate offer the actions that were evaluated; preflop chart spots offer Fold, Call or Raise. The reply starts with a one-line grade in the same five tiers as the table, then the best action and one reason; `?` shows the rest.
+
+Scheduling is a five-box Leitner system with gaps of 1, 3, 7, 14 and 30 days. A new spot first comes back the day after you played it. A correct answer moves it up one box and a miss sends it back to box 1; a correct answer in box 5 retires it. At most 20 spots are answered per day so the queue never becomes a wall; blunders come first. Each spot is the identical hand every time, so you may simply remember the answer; varied sibling spots are not built yet. Spots appear only once table grading saves them; until then Learn says the queue is empty.
+
+The first time you open Learn it offers five placement questions (rankings, starting hands, position, pot odds, outs), easy to hard, with answers shown only after all five; press S to skip and start every skill at level 0. **P** opens the progress screen: eight fundamentals with levels 0 to 5 that rise only after correct answers on separate days, a suggested focus, and the rate of inaccuracies or worse among recent graded table decisions (shown once at least 20 exist). `openfelt --stats` prints the same skill map. Hand-chart drill answers also count toward the starting-hands skill.
 
 `fundamentals`, `recreational`, and `competent` remain **heuristic profiles**, not independently rated skill levels or GTO opponents. `--opponent-style tight|balanced|loose` changes range width and bluff/call tendencies, while `--opponent-difficulty beginner|practiced` changes decision consistency independently. Ranges account for position and prior raises; postflop policy recognizes made hands and basic flush/open-ended draws and varies sizing. Opponents receive only their own cards and public data with separate random generators. Behavioral fixtures verify reproducibility and legal completion, but no claim of human-equivalent skill is made.
 

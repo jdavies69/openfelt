@@ -2,7 +2,7 @@ use clap::Parser;
 use terminal_poker::trainer::{
     drills::{self, DrillTopic},
     policy::{Difficulty, Profile, Style},
-    replay,
+    progress_ui, replay, review_queue,
     solver::RiverScenario,
     solver_ui,
     storage::{CoachingMode, Store},
@@ -120,14 +120,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(topic) = args.drill {
         let mut progress = store.progress()?;
         let seed = rand::random();
+        let mut skills = match store.skills() {
+            Ok(skills) => Some(skills),
+            Err(e) => {
+                eprintln!("Skill map not updated: {e}");
+                None
+            }
+        };
         drills::run(
             topic,
             seed,
             &mut std::io::stdin().lock(),
             &mut std::io::stdout(),
             &mut progress,
+            skills.as_mut(),
+            review_queue::today(),
         )?;
         store.save("progress.json", &progress)?;
+        if let Some(skills) = &skills {
+            if let Err(e) = store.save_skills(skills) {
+                eprintln!("Skill map not saved: {e}");
+            }
+        }
         if let Some(next) = practice_recommendation(&store, &progress) {
             println!("\nRecommended next practice: {next}");
         }
@@ -144,13 +158,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         for (topic, d) in &p.drills {
             println!(
-                "{topic}: {}/{} accepted answers across {} sets",
-                d.correct, d.attempts, d.completed_sets
+                "{}: {}/{} accepted answers across {} sets",
+                drills::topic_name(topic),
+                d.correct,
+                d.attempts,
+                d.completed_sets
             );
         }
         if let Some(next) = practice_recommendation(&store, &p) {
             println!("Recommended next practice: {next}");
         }
+        println!();
+        print!("{}", progress_ui::stats_text(&store, &p));
         return Ok(());
     }
     let first_run = !store.has_settings() && !explicit_setup;
