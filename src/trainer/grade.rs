@@ -110,6 +110,27 @@ impl Source {
     }
 }
 
+/// Canonical label for a table action. Grades store these strings in
+/// `ActionEv::action`, `better_action` and review-queue answers, so every
+/// producer and consumer must use this function rather than its own wording.
+/// Amounts are street totals in chips ("Raise to 12" means a total of 12).
+pub fn action_label(action: &crate::game::actions::Action) -> String {
+    use crate::game::actions::Action;
+    match action {
+        Action::Fold => "Fold".into(),
+        Action::Check => "Check".into(),
+        Action::Call(_) => "Call".into(),
+        Action::Bet(v) => format!("Bet {v}"),
+        Action::Raise(v) => format!("Raise to {v}"),
+        Action::AllIn(v) => format!("All-in to {v}"),
+    }
+}
+
+/// Answer choices for preflop chart-graded spots, which have no per-action EVs.
+/// A chart grade stores one of these in `better_action` (or none when the
+/// player's choice was already best).
+pub const CHART_CHOICES: [&str; 3] = ["Fold", "Call", "Raise"];
+
 /// EV of one available action for the hero's actual holding, in chips.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -268,5 +289,21 @@ mod tests {
             let text = serde_json::to_string(&value).unwrap();
             assert_eq!(serde_json::from_str::<GradeOutcome>(&text).unwrap(), value);
         }
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+    use crate::game::actions::Action;
+
+    #[test]
+    fn canonical_action_labels() {
+        assert_eq!(action_label(&Action::Fold), "Fold");
+        assert_eq!(action_label(&Action::Check), "Check");
+        assert_eq!(action_label(&Action::Call(7)), "Call");
+        assert_eq!(action_label(&Action::Bet(10)), "Bet 10");
+        assert_eq!(action_label(&Action::Raise(24)), "Raise to 24");
+        assert_eq!(action_label(&Action::AllIn(200)), "All-in to 200");
     }
 }
