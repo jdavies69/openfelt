@@ -1,0 +1,26 @@
+{
+  "seats": 4,
+  "small_blind": 1,
+  "big_blind": 2,
+  "opponents": {
+    "profile": "fundamentals",
+    "style": "balanced",
+    "difficulty": "practiced",
+    "aggression": 0.55,
+    "bluff_rate": 0.03,
+    "mistake_rate": 0.05
+  },
+  "coaching": "local",
+  "solver_feedback": true,
+  "practice_pace": "play",
+  "cloud": {
+    "model": "gpt-5.4-nano",
+    "timeout_seconds": 20,
+    "max_output_tokens": 600,
+    "max_requests": 30,
+    "input_usd_per_million": null,
+    "output_usd_per_million": null,
+    "budget_usd": null,
+    "pricing_as_of": null
+  }
+}

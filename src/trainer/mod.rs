@@ -12,6 +12,8 @@ pub mod provider;
 pub mod ranges;
 pub mod replay;
 pub mod replay_ui;
+pub mod review_queue;
+pub mod skills;
 pub mod solver;
 pub mod solver_ui;
 pub mod storage;

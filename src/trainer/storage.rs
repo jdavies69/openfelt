@@ -2,6 +2,8 @@
 use super::{
     facts::{Decision, Feedback},
     policy::PolicySettings,
+    review_queue::{ReviewQueue, REVIEW_QUEUE_VERSION},
+    skills::{SkillMap, SKILLS_VERSION},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -134,6 +136,24 @@ impl Store {
     pub fn progress(&self) -> Result<Progress, String> {
         self.load("progress.json")
     }
+    /// Learn review queue. A file written by a newer schema is refused and preserved.
+    pub fn review_queue(&self) -> Result<ReviewQueue, String> {
+        let queue: ReviewQueue = self.load(REVIEW_QUEUE_FILE)?;
+        check_version(REVIEW_QUEUE_FILE, queue.version, REVIEW_QUEUE_VERSION)?;
+        Ok(queue)
+    }
+    pub fn save_review_queue(&self, queue: &ReviewQueue) -> Result<(), String> {
+        self.save(REVIEW_QUEUE_FILE, queue)
+    }
+    /// Skill map. A file written by a newer schema is refused and preserved.
+    pub fn skills(&self) -> Result<SkillMap, String> {
+        let map: SkillMap = self.load(SKILLS_FILE)?;
+        check_version(SKILLS_FILE, map.version, SKILLS_VERSION)?;
+        Ok(map)
+    }
+    pub fn save_skills(&self, map: &SkillMap) -> Result<(), String> {
+        self.save(SKILLS_FILE, map)
+    }
     fn load<T: serde::de::DeserializeOwned + Default>(&self, name: &str) -> Result<T, String> {
         match fs::read(self.root.join(name)) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -177,6 +197,17 @@ impl Store {
         Ok(())
     }
 }
+pub const REVIEW_QUEUE_FILE: &str = "review_queue.json";
+pub const SKILLS_FILE: &str = "skills.json";
+fn check_version(name: &str, found: u32, supported: u32) -> Result<(), String> {
+    if found > supported {
+        Err(format!(
+            "{name} was written by a newer OpenFelt; original preserved"
+        ))
+    } else {
+        Ok(())
+    }
+}
 fn private_file(path: &Path, append: bool) -> Result<fs::File, String> {
     let mut options = OpenOptions::new();
     options
@@ -196,7 +227,92 @@ fn private_file(path: &Path, append: bool) -> Result<fs::File, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PracticePace, Settings};
+    use super::{CoachingMode, PracticePace, Progress, Settings, Store};
+    use crate::game::actions::Action;
+    use crate::trainer::{
+        grade::{GradedDecision, Source},
+        review_queue::{tests::observation, ReviewQueue},
+        skills::{Check, CheckKind, SkillMap, Subskill},
+    };
+
+    fn temp_store() -> Store {
+        Store {
+            root: std::env::temp_dir()
+                .join(format!("openfelt-learn-storage-{}", rand::random::<u64>())),
+        }
+    }
+
+    #[test]
+    fn committed_old_settings_and_progress_still_load() {
+        let settings: Settings = serde_json::from_str(include_str!(
+            "../../tests/fixtures/storage/settings_v1.json"
+        ))
+        .unwrap();
+        assert_eq!(settings.seats, 4);
+        assert!(settings.solver_feedback);
+        assert_eq!(settings.practice_pace, PracticePace::Play);
+        assert_eq!(settings.coaching, CoachingMode::Local);
+        settings.validate().unwrap();
+        let progress: Progress = serde_json::from_str(include_str!(
+            "../../tests/fixtures/storage/progress_v1.json"
+        ))
+        .unwrap();
+        assert_eq!((progress.hands, progress.decisions), (12, 31));
+        assert_eq!(progress.profit_chips, -18);
+        assert_eq!(progress.drills["preflop"].correct, 7);
+        assert_eq!(progress.review_patterns["pot_odds"].reconsider, 1);
+    }
+
+    #[test]
+    fn review_queue_and_skills_persist_privately_and_preserve_bad_files() {
+        let store = temp_store();
+        assert_eq!(store.review_queue().unwrap(), ReviewQueue::default());
+        assert_eq!(store.skills().unwrap(), SkillMap::default());
+
+        let mut queue = ReviewQueue::default();
+        let mut graded = GradedDecision::from_ev_loss(Source::Estimate, 10.0, 40).unwrap();
+        graded.better_action = Some("check".into());
+        queue.insert(observation(5, 2), Action::Bet(20), graded, None, 100);
+        store.save_review_queue(&queue).unwrap();
+        assert_eq!(store.review_queue().unwrap(), queue);
+
+        let mut skills = SkillMap::default();
+        skills.record(Check {
+            subskill: Subskill::Position,
+            id: "q1".into(),
+            correct: true,
+            day: 100,
+            kind: CheckKind::Drill,
+        });
+        store.save_skills(&skills).unwrap();
+        assert_eq!(store.skills().unwrap(), skills);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in [super::REVIEW_QUEUE_FILE, super::SKILLS_FILE] {
+                let mode = std::fs::metadata(store.root.join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o600, "{name}");
+            }
+        }
+
+        let path = store.root.join(super::REVIEW_QUEUE_FILE);
+        std::fs::write(&path, b"{not json").unwrap();
+        assert!(store
+            .review_queue()
+            .unwrap_err()
+            .contains("original preserved"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+
+        let path = store.root.join(super::SKILLS_FILE);
+        std::fs::write(&path, br#"{"version":99}"#).unwrap();
+        assert!(store.skills().unwrap_err().contains("newer OpenFelt"));
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"version":99}"#);
+        std::fs::remove_dir_all(&store.root).unwrap();
+    }
 
     #[test]
     fn solver_feedback_defaults_off_for_existing_settings_and_roundtrips() {

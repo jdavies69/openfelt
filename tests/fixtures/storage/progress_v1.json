@@ -1,0 +1,21 @@
+{
+  "hands": 12,
+  "decisions": 31,
+  "profit_chips": -18,
+  "concepts": {
+    "pot_odds": 4
+  },
+  "drills": {
+    "preflop": {
+      "attempts": 10,
+      "correct": 7,
+      "completed_sets": 1
+    }
+  },
+  "review_patterns": {
+    "pot_odds": {
+      "seen": 1,
+      "reconsider": 1
+    }
+  }
+}
