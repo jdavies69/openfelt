@@ -2,7 +2,7 @@
 
 Measured 2026-11-30 at commit `e1ab867` plus the harness added with this
 document. This is the measurement step of learning plan section 6.3. It does
-not change the model; fitting is a recommended follow-up.
+not change the model; fitting is a recommended follow-up. The fit has since been applied; see "Fitted model (v3)" at the end.
 
 Model measured: `public-action-heuristic-combos-v1` (`COMBO_MODEL_VERSION` in
 `src/trainer/ranges.rs`), the weights behind `opponent_combos` and, through
@@ -539,3 +539,188 @@ Consequence for grading (interpretation): facing a bet, modeled equity is too
 high, so Estimate grades are lenient on calls and can wrongly penalize correct
 folds. Fold grades from the Estimate source should not be trusted until the
 action likelihood is fitted (recommendation 2 above).
+
+## Fitted model (v3), 2026-11-30
+
+Model `public-action-fitted-combos-v3` (`COMBO_MODEL_VERSION`) and
+`public-action-fitted-v3` (`RANGE_MODEL_VERSION`). This applies
+recommendations 2 and 3 above. One weighting function in
+`src/trainer/ranges.rs` still feeds both `opponent_combos` (equity and
+Estimate grades) and the river solver's `ranges()`.
+
+### Method
+
+- **Prior.** Every holding starts equally likely, as dealt. The position
+  prior is gone; position enters only through the preflop actions it changes.
+  A seat that has not acted is uniform over the unseen cards.
+- **Likelihood.** Each public action of the seat multiplies the weight by
+  P(action class | hand class, betting situation), read from a fitted table
+  (`src/trainer/range_table.rs`, data in `src/trainer/range_table_data.txt`).
+  - Action classes: fold; check or call (including an all-in that only calls);
+    bet or raise (including an all-in that raises).
+  - Hand classes are computed from the candidate combination and the board
+    visible on that action's street only. Preflop (10): TT+, AK/AQ, 22-99,
+    other two broadway, suited ace, suited connector (gap at most 1, seven
+    high or better), offsuit ace, J8+ style high cards, other suited, other.
+    Postflop (9): air, draw (the bots' own test: four to a flush or four
+    consecutive ranks among all cards, river included), board pair only, weak
+    pair, top pair or overpair, two pair (including a pair on a paired board),
+    trips or set, straight or flush, full house or better. The classes follow
+    the features the bots' rules read, so a class carries what a bot reacts to.
+  - Situations are rebuilt from public data (blinds, then each action's
+    `wager_after`). Postflop: unopened, facing a call of at most 4 big blinds,
+    facing more. Preflop: big blind option, limped pot, raised pot with a call
+    of at most 4 big blinds, raised pot costing more; each split by late
+    position (cutoff, button, small blind) or not. 4 big blinds is the default
+    bots' price limit.
+- **Smoothing.** Per situation, action frequencies get one pseudo-count per
+  action; per hand class, 8 pseudo-observations follow the situation's
+  frequencies. Every likelihood is strictly positive and an unseen cell
+  carries no information. Weights are normalized to the heaviest combination
+  with a floor of 0.0001, so no holding is ever ruled out.
+- **Opponent settings.** The table is fitted to the trainer's default
+  opponents (fundamentals, balanced, practiced). `Decision` and the grader do
+  not carry the opponent settings, so the model cannot switch tables per
+  setting without a grader change (see remaining gaps).
+
+### Data
+
+```sh
+cargo run --release --locked --bin range_calibration -- --fit --hands 200000 --seed 1001 > src/trainer/range_table_data.txt
+```
+
+200,000 hands (2,319,670 bot decisions), about 15 seconds after the release
+build. The output is deterministic (rerun and diffed); the file holds 151
+count rows plus a provenance header, and a test round-trips it.
+
+### Held-out results
+
+Fit on seed 1001, scored on a different seed (2) with the harness:
+`cargo run --release --locked --bin range_calibration -- --hands 5000 --seed 2`
+(142,000 predictions each). v2 is the model at `1162127`.
+
+| Street | v2 bits over uniform | v3 bits over uniform | v2 bucket TV | v3 bucket TV | uniform bucket TV |
+|---|---:|---:|---:|---:|---:|
+| preflop | +0.052 ± 0.002 | +0.297 ± 0.006 | 0.076 | 0.004 | 0.123 |
+| flop | +0.256 ± 0.006 | +1.083 ± 0.020 | 0.075 | 0.004 | 0.100 |
+| turn | +0.304 ± 0.007 | +1.235 ± 0.022 | 0.080 | 0.013 | 0.104 |
+| river | +0.340 ± 0.008 | +1.383 ± 0.024 | 0.074 | 0.014 | 0.097 |
+
+Preflop, seats that have not acted are now exactly uniform (+0.000 against
+-0.025 for v2), which is why only 16.7% of preflop samples sit above uniform:
+the rest equal it.
+
+Bet and raise slices, bits over uniform:
+
+| Slice | Street | v2 | v3 |
+|---|---|---:|---:|
+| last completed-street action bet/raise | flop | +0.603 ± 0.032 | +2.114 ± 0.120 |
+| last completed-street action bet/raise | turn | +0.947 ± 0.049 | +2.582 ± 0.121 |
+| last completed-street action bet/raise | river | +0.885 ± 0.038 | +2.447 ± 0.081 |
+| current-street action bet/raise | preflop | +0.514 ± 0.023 | +1.861 ± 0.080 |
+| current-street action bet/raise | flop | +0.774 ± 0.033 | +2.390 ± 0.102 |
+| current-street action bet/raise | turn | +0.805 ± 0.032 | +2.335 ± 0.072 |
+| current-street action bet/raise | river | +0.592 ± 0.024 | +1.938 ± 0.053 |
+
+The current-street bet/raise slice is the grading case: the opponent has just
+bet or raised and the hero must respond.
+
+Bucket gaps, predicted / observed. The harness now also prints the largest
+gaps by current-street action.
+
+| Street | Slice | Bucket | v2 | v3 |
+|---|---|---|---:|---:|
+| turn | last completed bet/raise | air | 0.291 / 0.082 | 0.057 / 0.082 |
+| turn | last completed bet/raise | two pair | 0.246 / 0.503 | 0.510 / 0.503 |
+| river | last completed bet/raise | air | 0.210 / 0.039 | 0.036 / 0.039 |
+| river | last completed bet/raise | two pair | 0.314 / 0.516 | 0.536 / 0.516 |
+| turn | current bet/raise | air | 0.277 / 0.034 | 0.043 / 0.034 |
+| turn | current bet/raise | two pair | 0.260 / 0.561 | 0.578 / 0.561 |
+| river | current bet/raise | air | 0.200 / 0.026 | 0.022 / 0.026 |
+| river | current bet/raise | two pair | 0.307 / 0.545 | 0.574 / 0.545 |
+| flop | current bet/raise | air | 0.460 / 0.118 | 0.100 / 0.118 |
+| flop | current bet/raise | two pair | 0.152 / 0.488 | 0.486 / 0.488 |
+| river | last completed call | full house+ | 0.153 / 0.055 | 0.064 / 0.055 |
+
+In v3 the largest gap in either top-12 list of the default run is 0.035
+(river, current-street call, two pair: 0.366 against 0.331). The harness's
+own even/odd held-out multipliers no longer improve on v3 (river +1.364
+plain, +1.356 with multipliers), so a per-line class correction has nothing
+left to add at these sample sizes.
+
+### Other opponent settings (beginner difficulty, seed 2, 5,000 hands)
+
+| Street | v2 | v3 (fitted to practiced) |
+|---|---:|---:|
+| preflop | +0.031 ± 0.002 | +0.037 ± 0.008 |
+| flop | +0.127 ± 0.005 | +0.104 ± 0.020 |
+| turn | +0.174 ± 0.006 | +0.245 ± 0.021 |
+| river | +0.201 ± 0.007 | +0.366 ± 0.024 |
+
+Beginner bots add a 20% chance of calling anything. The practiced table
+treats those calls as rare, so v3 underweights weak holdings after a beginner
+calls (preflop call: other two broadway predicted 0.427 against 0.251
+observed; flop call: air 0.361 against 0.473). Bets stay well modeled. For
+beginners the flop is no better than v2; turn and river are.
+
+### Grade calibration before and after
+
+`cargo test --release --locked --lib trainer::grader::tests::calibration -- --ignored --nocapture`,
+defaults (2,000 hands, 40 river solves), hero = competent bot. Thresholds
+unchanged. Tiers: best, correct, inaccuracy, wrong, blunder.
+
+Before (v2, `1162127`):
+
+| Source/action | Total | Best | Correct | Inacc. | Wrong | Blunder | Wrong or worse |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| chart/call | 181 | 0 | 0 | 169 | 0 | 12 | 6.6% |
+| chart/fold | 579 | 413 | 0 | 101 | 65 | 0 | 11.2% |
+| chart/raise | 40 | 27 | 0 | 5 | 0 | 8 | 20.0% |
+| estimate/call | 172 | 111 | 3 | 6 | 17 | 35 | 30.2% |
+| estimate/fold | 74 | 53 | 0 | 4 | 5 | 12 | 23.0% |
+| solver/call | 24 | 11 | 0 | 4 | 4 | 5 | 37.5% |
+| solver/fold | 1 | 1 | 0 | 0 | 0 | 0 | 0.0% |
+| solver/raise | 14 | 5 | 5 | 2 | 2 | 0 | 14.3% |
+
+After (v3):
+
+| Source/action | Total | Best | Correct | Inacc. | Wrong | Blunder | Wrong or worse |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| chart/call | 181 | 0 | 0 | 169 | 0 | 12 | 6.6% |
+| chart/fold | 579 | 413 | 0 | 101 | 65 | 0 | 11.2% |
+| chart/raise | 40 | 27 | 0 | 5 | 0 | 8 | 20.0% |
+| estimate/call | 172 | 78 | 0 | 8 | 21 | 65 | 50.0% |
+| estimate/fold | 74 | 71 | 0 | 2 | 1 | 0 | 1.4% |
+| solver/call | 24 | 13 | 1 | 3 | 2 | 5 | 29.2% |
+| solver/fold | 1 | 1 | 0 | 0 | 0 | 0 | 0.0% |
+| solver/raise | 14 | 4 | 3 | 4 | 2 | 1 | 21.4% |
+
+Not-graded counts and the one solver failure are unchanged. Estimate overall:
+246 graded, 28.0% wrong or worse before, 35.4% after. Solver overall: 28.2%
+before, 25.6% after. Chart grades do not use the range model.
+
+Reading (interpretation): wrongly penalized folds are gone (estimate/fold
+wrong or worse 23.0% to 1.4%). The estimate now penalizes many more calls:
+the competent hero bot calls a bet of up to 3 big blinds with any pair or
+draw, and the default bots bet almost only with two pair or better, so those
+calls lose against these bots. That is the intended meaning ("best against
+these bots"), but call grades also inherit the estimate's limits: equity
+ignores future betting, so draws and implied odds are undervalued.
+
+### Remaining gaps
+
+1. **Opponent settings.** The table fits the default opponents only. Beginner
+   difficulty and looser profiles call much more widely. A table per
+   difficulty (and style) is one `--fit` run each, but selecting it needs the
+   opponent settings on `Decision` or in the grader's call to
+   `equity_report`, which this change does not touch.
+2. **Bet sizing.** The bots bet two thirds of the pot with made hands and one
+   third with bluffs. The table separates calls only by cost (at most 4 big
+   blinds, or more), not by bet size relative to the pot.
+3. **Price limit.** "Cheap" uses the default bots' 4 big blind limit; the
+   recreational (10), competent (3), tight and loose settings move it.
+4. **Weight floor.** The 0.0001 floor limits how far repeated bets can
+   exclude air; the bots' true odds after three bets are lower.
+5. **Hero is a bot.** As before, every seat in the simulation is a bot; the
+   situations a human hero creates (for example large raises) are rarer in the
+   fit data and rely more on smoothing.

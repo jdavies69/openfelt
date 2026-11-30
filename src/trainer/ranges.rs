@@ -1,41 +1,47 @@
-//! Explainable public-history range assumptions.
+//! Opponent range model fitted to the trainer's bots.
 //!
-//! These weights are a bounded teaching heuristic. They are not calibrated
-//! posteriors and never inspect an opponent's cards or condition an opponent
-//! range on the hero's private cards.
+//! Weights never inspect an opponent's cards or condition an opponent range on
+//! the hero's private cards. They are fitted to the trainer's own opponents
+//! (learning plan section 6.3): grades mean "best against these bots", not
+//! against equilibrium play.
 //!
 //! Two views share one weighting function:
 //! - [`ranges`] builds the river solver's range strings for exactly two players.
 //! - [`opponent_combos`] builds weighted concrete combinations for any street
 //!   and any number of active players, for equity estimates.
 //!
-//! Both weight a combination by a position prior times one likelihood per
-//! public action the seat took. Each action is scored only against the board
-//! visible on that action's street, using one likelihood function.
+//! Both start every holding equally likely, as dealt, and multiply one
+//! likelihood per public action the seat took:
+//! P(action class | hand class, betting situation), read from the fitted
+//! table in [`super::range_table`]. Each action is scored only against the
+//! board visible on that action's street.
 //! The solver view counts actions on completed streets only, because the river
 //! solver replays the current street's actions itself. The combination view
 //! also counts the current street's actions, so a bet the hero faces right now
 //! narrows the opponent's range for equity and grading.
 
-use super::facts::{Decision, Observation, PublicAction};
+use super::facts::{Decision, Observation};
+use super::range_table::{self, hand_class, street_index, visible_cards};
 use crate::game::{
-    actions::Action,
     deck::{Card, Rank, Suit},
-    hand::evaluate_hand,
     multiway::MultiwayPhase,
     seat::SeatId,
     table::HandParticipation,
 };
 
-pub const RANGE_MODEL_VERSION: &str = "public-action-heuristic-v1";
+/// Version of the river solver's range model returned by [`ranges`].
+/// `-v1` was a hand-written strength heuristic with a position prior; `-v3`
+/// uses the fitted action table and a uniform prior.
+pub const RANGE_MODEL_VERSION: &str = "public-action-fitted-v3";
 
 /// Version of the any-street combination model returned by [`opponent_combos`].
-/// It reuses the river weights unchanged and adds card removal for the hero.
-/// `-v2` adds the current street's public actions (`-v1` ignored them).
-pub const COMBO_MODEL_VERSION: &str = "public-action-heuristic-combos-v2";
+/// It uses the same weights as [`RANGE_MODEL_VERSION`] and adds card removal
+/// for the hero. `-v1` ignored the current street's actions, `-v2` added them
+/// to the heuristic, `-v3` replaces the heuristic with the fitted table.
+pub const COMBO_MODEL_VERSION: &str = "public-action-fitted-combos-v3";
 
 /// Smallest weight any board-compatible combination keeps, relative to the
-/// heaviest one. No holding is ever ruled out by the heuristic alone.
+/// heaviest one. No holding is ever ruled out by the model alone.
 const WEIGHT_FLOOR: f64 = 0.000_1;
 
 /// One concrete opponent holding and its relative weight in `(0, 1]`.
@@ -92,8 +98,8 @@ fn ranges_from_observation(observation: &Observation) -> Result<LiveRanges, Stri
         .find(|seat| *seat != ip_seat)
         .expect("two distinct active seats");
 
-    let (oop, oop_examples) = weighted_range(observation, oop_seat, false);
-    let (ip, ip_examples) = weighted_range(observation, ip_seat, true);
+    let (oop, oop_examples) = weighted_range(observation, oop_seat);
+    let (ip, ip_examples) = weighted_range(observation, ip_seat);
     Ok(LiveRanges {
         oop,
         ip,
@@ -102,9 +108,9 @@ fn ranges_from_observation(observation: &Observation) -> Result<LiveRanges, Stri
         model_version: RANGE_MODEL_VERSION.into(),
         assumptions: vec![
             format!("Range model: {RANGE_MODEL_VERSION}."),
-            "Ranges use a broad positive preflop position prior and public actions through the turn only.".into(),
-            "Action likelihood uses only cards public on that action's street; river action is replayed by the solver.".into(),
-            "Weights are an explainable teaching heuristic, not a calibrated posterior or GTO range.".into(),
+            "Ranges start every holding equally likely and use public actions through the turn only.".into(),
+            "Each action is weighed by how often the trainer's bots take it with that hand class, measured in simulation; only cards public on that action's street count, and river action is replayed by the solver.".into(),
+            "Weights are fitted to the trainer's default bots, not a GTO range; against other players they are only an approximation.".into(),
             "Opponent weights do not use the hero's private cards; the final public river board removes impossible combinations.".into(),
             format!("OOP highest-weight examples: {}.", oop_examples.join(", ")),
             format!("IP highest-weight examples: {}.", ip_examples.join(", ")),
@@ -147,7 +153,7 @@ pub fn opponent_combos(observation: &Observation, seat: SeatId) -> Result<Oppone
         return Err("Opponent ranges are only modeled for players still in the hand".into());
     }
     let in_position = last_to_act(observation, &active) == seat;
-    let weighted = raw_weights(observation, seat, in_position, Streets::ThroughCurrent);
+    let weighted = raw_weights(observation, seat, Streets::ThroughCurrent);
     let maximum = maximum_weight(&weighted);
     let combos = weighted
         .into_iter()
@@ -181,8 +187,8 @@ pub fn all_opponent_combos(observation: &Observation) -> Result<Vec<OpponentComb
 pub fn combo_model_assumptions() -> Vec<String> {
     vec![
         format!("Range model: {COMBO_MODEL_VERSION} (weights from {RANGE_MODEL_VERSION})."),
-        "Opponent ranges are an explainable teaching heuristic, not a calibrated posterior or GTO range; their accuracy has not been measured yet.".into(),
-        "Weights use a broad preflop position prior and every public action so far, including the current street, so a bet you face narrows that player's range.".into(),
+        "Opponent ranges are fitted to how the trainer's default bots play, measured in simulation; they are not GTO ranges.".into(),
+        "Every holding starts equally likely; every public action so far, including the current street, reweights it by how often the bots take that action with that hand class, so a bet you face narrows that player's range.".into(),
         "Each action is scored only against the board public on that action's street.".into(),
         "The hero's cards only remove impossible combinations; they never change an opponent's weights.".into(),
     ]
@@ -220,15 +226,6 @@ fn last_to_act(observation: &Observation, active: &[SeatId]) -> SeatId {
         .expect("at least one active seat")
 }
 
-fn street_index(phase: MultiwayPhase) -> u8 {
-    match phase {
-        MultiwayPhase::Preflop => 0,
-        MultiwayPhase::Flop => 1,
-        MultiwayPhase::Turn => 2,
-        MultiwayPhase::River | MultiwayPhase::Showdown | MultiwayPhase::HandComplete => 3,
-    }
-}
-
 /// Which of a seat's public actions feed its weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Streets {
@@ -239,38 +236,33 @@ enum Streets {
 }
 
 /// Unnormalized weights for every combination compatible with the public
-/// board, from the seat's actions on the streets `streets` selects.
-fn raw_weights(
-    observation: &Observation,
-    seat: SeatId,
-    in_position: bool,
-    streets: Streets,
-) -> Vec<([Card; 2], f64)> {
+/// board, from the seat's actions on the streets `streets` selects. Every
+/// holding starts at weight one; each action multiplies in the fitted
+/// likelihood of that action for the holding's class on that street's board.
+fn raw_weights(observation: &Observation, seat: SeatId, streets: Streets) -> Vec<([Card; 2], f64)> {
     let decision_street = street_index(observation.phase);
-    let actions = observation
-        .public_history
-        .iter()
-        .filter(|action| {
-            action.seat == seat
-                && match streets {
-                    Streets::Completed => street_index(action.phase) < decision_street,
-                    Streets::ThroughCurrent => street_index(action.phase) <= decision_street,
-                }
+    let actions = range_table::seat_actions(observation, seat)
+        .into_iter()
+        .filter(|action| match streets {
+            Streets::Completed => action.street < decision_street,
+            Streets::ThroughCurrent => action.street <= decision_street,
         })
         .collect::<Vec<_>>();
+    let table = range_table::fitted();
     candidate_combos(&observation.board)
         .into_iter()
         .map(|cards| {
-            let mut weight = preflop_prior(cards, in_position);
+            let mut classes = [None; 4];
+            let mut weight = 1.0;
             for action in &actions {
-                weight *= action_likelihood(
-                    cards,
-                    action,
-                    &observation.board,
-                    observation.big_blind_chips,
-                );
+                let street = usize::from(action.street);
+                let class = *classes[street].get_or_insert_with(|| {
+                    let visible = visible_cards(action.street).min(observation.board.len());
+                    hand_class(cards, &observation.board[..visible])
+                });
+                weight *= table.likelihood(action.situation, class, action.action);
             }
-            (cards, weight.max(WEIGHT_FLOOR))
+            (cards, weight)
         })
         .collect()
 }
@@ -280,15 +272,11 @@ fn maximum_weight(weighted: &[([Card; 2], f64)]) -> f64 {
         .iter()
         .map(|(_, weight)| *weight)
         .fold(0.0_f64, f64::max)
-        .max(WEIGHT_FLOOR)
+        .max(f64::MIN_POSITIVE)
 }
 
-fn weighted_range(
-    observation: &Observation,
-    seat: SeatId,
-    in_position: bool,
-) -> (String, Vec<String>) {
-    let mut combos = raw_weights(observation, seat, in_position, Streets::Completed);
+fn weighted_range(observation: &Observation, seat: SeatId) -> (String, Vec<String>) {
+    let mut combos = raw_weights(observation, seat, Streets::Completed);
     let maximum = maximum_weight(&combos);
     let mut examples = combos.clone();
     examples.sort_by(|left, right| right.1.total_cmp(&left.1));
@@ -336,50 +324,6 @@ fn candidate_combos(board: &[Card]) -> Vec<[Card; 2]> {
     result
 }
 
-fn preflop_prior(cards: [Card; 2], in_position: bool) -> f64 {
-    let high = cards[0].rank.max(cards[1].rank) as u8 as f64;
-    let low = cards[0].rank.min(cards[1].rank) as u8 as f64;
-    let pair = cards[0].rank == cards[1].rank;
-    let suited = cards[0].suit == cards[1].suit;
-    let gap = (high - low).abs();
-    let strength = if pair {
-        0.45 + high / 28.0
-    } else {
-        0.08 + (high + low) / 42.0 + if suited { 0.10 } else { 0.0 } + (4.0 - gap).max(0.0) * 0.025
-    }
-    .clamp(0.05, 1.0);
-    if in_position {
-        0.28 + 0.72 * strength
-    } else {
-        0.16 + 0.84 * strength
-    }
-}
-
-fn action_likelihood(
-    cards: [Card; 2],
-    public_action: &PublicAction,
-    board: &[Card],
-    big_blind: u32,
-) -> f64 {
-    let visible = match public_action.phase {
-        MultiwayPhase::Preflop => 0,
-        MultiwayPhase::Flop => 3,
-        MultiwayPhase::Turn => 4,
-        MultiwayPhase::River | MultiwayPhase::Showdown | MultiwayPhase::HandComplete => 5,
-    }
-    .min(board.len());
-    let strength = evaluate_hand(&cards, &board[..visible]).strength();
-    let base = match public_action.action {
-        Action::Fold => 0.08 + 0.82 * (1.0 - strength),
-        Action::Check => 0.55 + 0.35 * (1.0 - strength),
-        Action::Call(_) => 0.25 + 0.75 * strength,
-        Action::Bet(_) | Action::Raise(_) | Action::AllIn(_) => 0.12 + 0.88 * strength,
-    };
-    let wager_bb = f64::from(public_action.wager_after) / f64::from(big_blind.max(1));
-    let sizing_tilt = 1.0 + wager_bb.ln_1p().min(5.0) * 0.08 * (strength - 0.5);
-    (base * sizing_tilt).max(0.01)
-}
-
 fn card_code(card: Card) -> String {
     let rank = match card.rank {
         Rank::Ten => "T",
@@ -397,8 +341,13 @@ fn card_code(card: Card) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::{multiway::MultiwayLegalActions, table::HandParticipation};
-    use crate::trainer::facts::PublicSeat;
+    use crate::game::{
+        actions::Action,
+        hand::{evaluate_hand, HandRank},
+        multiway::MultiwayLegalActions,
+        table::HandParticipation,
+    };
+    use crate::trainer::facts::{PublicAction, PublicSeat};
 
     fn seat(index: u8) -> SeatId {
         SeatId::new(index).unwrap()
@@ -496,21 +445,35 @@ mod tests {
 
     #[test]
     fn action_strength_uses_only_the_board_known_on_that_street() {
-        let action = PublicAction {
+        // A turn decision after a flop bet: the flop bet is scored on the flop
+        // alone, so a different turn card leaves the weight of every
+        // combination it does not remove unchanged.
+        let mut turn = observation();
+        turn.phase = MultiwayPhase::Turn;
+        turn.board.truncate(4);
+        turn.public_history = vec![PublicAction {
             phase: MultiwayPhase::Flop,
-            seat: seat(0),
+            seat: seat(1),
             action: Action::Bet(8),
             wager_after: 8,
-        };
-        let cards = [card(Rank::Ace, Suit::Clubs), card(Rank::King, Suit::Clubs)];
-        let first = observation().board;
-        let mut different_future = first.clone();
-        different_future[3] = card(Rank::Ace, Suit::Diamonds);
-        different_future[4] = card(Rank::King, Suit::Diamonds);
-        assert_eq!(
-            action_likelihood(cards, &action, &first, 2),
-            action_likelihood(cards, &action, &different_future, 2)
-        );
+        }];
+        let mut other_turn = turn.clone();
+        other_turn.board[3] = card(Rank::Ace, Suit::Diamonds);
+        let first = opponent_combos(&turn, seat(1)).unwrap();
+        let second = opponent_combos(&other_turn, seat(1)).unwrap();
+        let second = second
+            .combos
+            .iter()
+            .map(|combo| (combo.cards, combo.weight))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut shared = 0;
+        for combo in &first.combos {
+            if let Some(weight) = second.get(&combo.cards) {
+                assert_eq!(*weight, combo.weight, "{:?}", combo.cards);
+                shared += 1;
+            }
+        }
+        assert!(shared > 900);
     }
 
     #[test]
@@ -733,19 +696,26 @@ mod tests {
         );
     }
 
-    /// Weighted share of the range holding two pair or better on the board.
-    fn strong_share(observation: &Observation, combos: &OpponentCombos) -> f64 {
-        let mut strong = 0.0;
+    /// Weighted share of the range whose made hand on the board passes `keep`.
+    fn share(
+        observation: &Observation,
+        combos: &OpponentCombos,
+        keep: impl Fn(HandRank) -> bool,
+    ) -> f64 {
+        let mut kept = 0.0;
         let mut total = 0.0;
         for combo in &combos.combos {
             total += combo.weight;
-            if evaluate_hand(&combo.cards, &observation.board).rank
-                >= crate::game::hand::HandRank::TwoPair
-            {
-                strong += combo.weight;
+            if keep(evaluate_hand(&combo.cards, &observation.board).rank) {
+                kept += combo.weight;
             }
         }
-        strong / total
+        kept / total
+    }
+
+    /// Weighted share of the range holding two pair or better on the board.
+    fn strong_share(observation: &Observation, combos: &OpponentCombos) -> f64 {
+        share(observation, combos, |rank| rank >= HandRank::TwoPair)
     }
 
     #[test]
@@ -765,12 +735,88 @@ mod tests {
             action: Action::Bet(40),
             wager_after: 40,
         });
-        let after_check = strong_share(&checked, &opponent_combos(&checked, seat(1)).unwrap());
-        let after_bet = strong_share(&big_bet, &opponent_combos(&big_bet, seat(1)).unwrap());
+        let check_range = opponent_combos(&checked, seat(1)).unwrap();
+        let bet_range = opponent_combos(&big_bet, seat(1)).unwrap();
+        let after_check = strong_share(&checked, &check_range);
+        let after_bet = strong_share(&big_bet, &bet_range);
         assert!(
             after_bet > after_check * 1.5,
             "bet {after_bet:.3} vs check {after_check:.3}"
         );
+        // The bots bet the river almost only with two pair or better, so the
+        // fitted model keeps little weight on hands without a pair.
+        let air = share(&big_bet, &bet_range, |rank| rank == HandRank::HighCard);
+        assert!(after_bet > 0.7, "two pair or better {after_bet:.3}");
+        assert!(air < 0.1, "high card {air:.3}");
+    }
+
+    #[test]
+    fn a_seat_that_has_not_acted_is_uniform_over_unseen_cards() {
+        let mut preflop = observation();
+        preflop.phase = MultiwayPhase::Preflop;
+        preflop.board.clear();
+        preflop.public_history.clear();
+        let combos = opponent_combos(&preflop, seat(1)).unwrap();
+        assert_eq!(combos.combos.len(), 1_225);
+        assert!(combos.combos.iter().all(|combo| combo.weight == 1.0));
+        // A preflop raise moves weight to premium holdings.
+        preflop.public_history.push(PublicAction {
+            phase: MultiwayPhase::Preflop,
+            seat: seat(1),
+            action: Action::Raise(6),
+            wager_after: 6,
+        });
+        let raised = opponent_combos(&preflop, seat(1)).unwrap();
+        let weight_of = |first: Card, second: Card| {
+            raised
+                .combos
+                .iter()
+                .find(|combo| combo.cards.contains(&first) && combo.cards.contains(&second))
+                .unwrap()
+                .weight
+        };
+        let kings = weight_of(
+            card(Rank::King, Suit::Spades),
+            card(Rank::King, Suit::Hearts),
+        );
+        let trash = weight_of(
+            card(Rank::Seven, Suit::Clubs),
+            card(Rank::Two, Suit::Diamonds),
+        );
+        assert!(kings > 10.0 * trash, "KK {kings} vs 72o {trash}");
+    }
+
+    #[test]
+    fn calls_cap_the_range_below_the_hands_that_would_raise() {
+        // Facing a turn bet, the bots raise their strongest hands about half
+        // the time and call with the rest of what they continue with, so a
+        // raise holds more two pair or better than a call does.
+        let mut turn = observation();
+        turn.phase = MultiwayPhase::Turn;
+        turn.board.truncate(4);
+        turn.actor = seat(1);
+        turn.public_history
+            .retain(|action| action.phase == MultiwayPhase::Preflop);
+        turn.public_history.push(PublicAction {
+            phase: MultiwayPhase::Turn,
+            seat: seat(1),
+            action: Action::Bet(6),
+            wager_after: 6,
+        });
+        let with = |action: Action, wager_after: u32| {
+            let mut spot = turn.clone();
+            spot.public_history.push(PublicAction {
+                phase: MultiwayPhase::Turn,
+                seat: seat(0),
+                action,
+                wager_after,
+            });
+            let range = opponent_combos(&spot, seat(0)).unwrap();
+            strong_share(&spot, &range)
+        };
+        let called = with(Action::Call(6), 6);
+        let raised = with(Action::Raise(24), 24);
+        assert!(raised > called, "raise {raised:.3} vs call {called:.3}");
     }
 
     #[test]

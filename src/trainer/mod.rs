@@ -14,6 +14,7 @@ pub mod macos_credentials;
 pub mod policy;
 pub mod progress_ui;
 pub mod provider;
+pub mod range_table;
 pub mod ranges;
 pub mod replay;
 pub mod replay_ui;

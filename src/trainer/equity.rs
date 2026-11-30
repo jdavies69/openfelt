@@ -6,10 +6,11 @@
 //! undealt deck are never available to this module.
 //!
 //! Assumptions, stated plainly:
-//! - Opponent holdings come from [`ranges::opponent_combos`], a hand-written
-//!   heuristic over public actions. It is not a calibrated or equilibrium range
-//!   and its accuracy has not been measured yet. Every number below inherits
-//!   that limitation.
+//! - Opponent holdings come from [`ranges::opponent_combos`], a model of the
+//!   trainer's default bots fitted in simulation over public actions (see
+//!   `docs/research/range-model-calibration.md`). It is not an equilibrium
+//!   range and fits other players only approximately. Every number below
+//!   inherits that limitation.
 //! - Equity is the hero's expected share of the pot if every remaining board
 //!   card is dealt and nobody bets or folds again. Future betting, fold equity
 //!   and side pots are ignored, so it is an estimate, not an EV.
@@ -852,7 +853,7 @@ mod tests {
         assert!(report
             .assumptions
             .iter()
-            .any(|line| line.contains("heuristic")));
+            .any(|line| line.contains("fitted") && line.contains("not GTO")));
         assert!(report
             .assumptions
             .iter()

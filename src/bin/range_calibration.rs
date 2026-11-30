@@ -1,10 +1,16 @@
 //! Measures the trainer's opponent range model against the trainer's own bots.
 //!
 //! Example: `cargo run --release --bin range_calibration -- --hands 20000 --seed 1`
+//!
+//! With `--fit`, it instead counts the bots' actions by hand class and betting
+//! situation and prints the range model's data file:
+//! `cargo run --release --locked --bin range_calibration -- --fit --hands 200000 --seed 1001 > src/trainer/range_table_data.txt`
 use clap::{Parser, ValueEnum};
 use std::time::Instant;
 use terminal_poker::trainer::policy::{Difficulty, Profile, Style};
-use terminal_poker::training::range_calibration::{render_markdown, run, CalibrationConfig};
+use terminal_poker::training::range_calibration::{
+    fit, render_fit, render_markdown, run, CalibrationConfig,
+};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Format {
@@ -34,6 +40,9 @@ struct Args {
     difficulty: Option<Difficulty>,
     #[arg(long, value_enum, default_value_t = Format::Markdown)]
     format: Format,
+    /// Print the fitted range table data file instead of a calibration report.
+    #[arg(long)]
+    fit: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -49,6 +58,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.opponents.difficulty = difficulty;
     }
     let started = Instant::now();
+    if args.fit {
+        let (counts, decisions) = fit(&config)?;
+        eprintln!(
+            "fitted {} hands, {} bot decisions in {:.1}s",
+            config.hands,
+            decisions,
+            started.elapsed().as_secs_f64()
+        );
+        print!("{}", render_fit(&config, &counts, decisions));
+        return Ok(());
+    }
     let report = run(&config)?;
     eprintln!(
         "simulated {} hands, {} predictions in {:.1}s",

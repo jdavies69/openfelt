@@ -187,8 +187,14 @@ pub fn behavior_limitations() -> &'static [&'static str] {
 }
 
 fn has_flush_or_open_ended_draw(o: &Observation) -> bool {
+    flush_or_straight_draw(o.hole_cards.iter().chain(o.board.iter()).copied())
+}
+
+/// The bots' postflop draw test: four cards of one suit, or four consecutive
+/// ranks, among the given cards (hole cards and board together). The range
+/// model reuses it so its hand classes match what the bots react to.
+pub(crate) fn flush_or_straight_draw(cards: impl Iterator<Item = crate::game::deck::Card>) -> bool {
     use std::collections::BTreeMap;
-    let cards = o.hole_cards.iter().chain(o.board.iter());
     let mut suits = BTreeMap::new();
     let mut ranks = Vec::new();
     for c in cards {
