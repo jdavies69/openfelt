@@ -11,6 +11,7 @@ pub mod deal;
 pub mod evaluation;
 pub mod observation;
 pub mod policy;
+pub mod range_calibration;
 
 pub use action::{legal_policy_actions, map_policy_action, PolicyActionError, PolicyActionV1};
 pub use arena::{
