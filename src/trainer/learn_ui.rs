@@ -18,6 +18,7 @@ use super::{
         Subskill, PLACEMENT_QUESTIONS,
     },
     storage::Store,
+    vs_open,
 };
 use crate::game::{actions::Action, deck::Card, seat::SeatId, table::HandParticipation};
 use crossterm::event::KeyCode;
@@ -441,7 +442,7 @@ impl LearnUi {
                 lines.push(String::new());
                 lines.push("What do you do?".into());
                 for (i, choice) in choices.iter().enumerate() {
-                    lines.push(format!("[{}] {choice}", i + 1));
+                    lines.push(format!("[{}] {}", i + 1, display_label(item, choice)));
                 }
                 lines.push(String::new());
                 lines.push("Press a number to answer.  [Esc] back".into());
@@ -498,10 +499,11 @@ impl LearnUi {
         let result = &reveal.result;
         let mut lines = vec![result.graded.headline(bb), String::new()];
         let best = best_action(item);
+        let chosen = display_label(item, &reveal.chosen);
         lines.push(match &best {
-            Some(best) if *best == reveal.chosen => format!("You chose {best}, the best action."),
-            Some(best) => format!("You chose {}. Best: {best}.", reveal.chosen),
-            None => format!("You chose {}.", reveal.chosen),
+            Some(best) if *best == reveal.chosen => format!("You chose {chosen}, the best action."),
+            Some(best) => format!("You chose {chosen}. Best: {}.", display_label(item, best)),
+            None => format!("You chose {chosen}."),
         });
         let reasons = &item.graded.reasons;
         let key = key_reason(reasons);
@@ -554,6 +556,20 @@ impl LearnUi {
         let why = if self.details { "hide" } else { "why" };
         lines.push(format!("[?] {why}  [Enter] next  [Esc] back"));
         lines
+    }
+}
+
+/// How a stored choice label is shown. Facing one open raise, the chart's
+/// "Raise" means a re-raise, so it says so; the stored label passed to
+/// `ReviewQueue::answer` stays "Raise".
+pub fn display_label(item: &ReviewItem, label: &str) -> String {
+    if item.graded.source == Source::Chart
+        && label == CHART_CHOICES[2]
+        && vs_open::facing_open(&item.observation).is_ok()
+    {
+        format!("{label} (re-raise)")
+    } else {
+        label.to_string()
     }
 }
 
@@ -980,6 +996,59 @@ mod tests {
         // Only the hero's two cards and the five board cards are displayed.
         let shown_cards = lines.matches('\u{FE0E}').count();
         assert_eq!(shown_cards, 7, "{lines}");
+    }
+
+    #[test]
+    fn facing_an_open_raise_the_chart_raise_reads_as_a_re_raise() {
+        let store = temp_store("reraise");
+        let mut o = observation(11, 2);
+        o.phase = MultiwayPhase::Preflop;
+        o.board.clear();
+        o.history = vec![(SeatId::new(1).unwrap(), Action::Raise(6))];
+        assert!(
+            vs_open::facing_open(&o).is_ok(),
+            "{:?}",
+            vs_open::facing_open(&o)
+        );
+        let mut graded = GradedDecision::from_chart(Grade::Wrong);
+        graded.better_action = Some("Raise".into());
+        graded.reasons = vec![
+            "Called.".into(),
+            "Better: Raise.".into(),
+            "Big hands re-raise.".into(),
+        ];
+        let mut queue = ReviewQueue::default();
+        let id = match queue.insert(o, Action::Call(4), graded, None, DAY - 1) {
+            InsertOutcome::Added(id) => id,
+            other => panic!("{other:?}"),
+        };
+        let mut ui = LearnUi::with(queue, placed(), DAY);
+        ui.key(KeyCode::Enter, &store);
+        let spot = text(&ui);
+        assert!(spot.contains("[1] Fold"), "{spot}");
+        assert!(spot.contains("[2] Call"), "{spot}");
+        assert!(spot.contains("[3] Raise (re-raise)"), "{spot}");
+        // The answer is graded against the stored label "Raise".
+        ui.key(KeyCode::Char('3'), &store);
+        let reveal = text(&ui);
+        assert!(
+            reveal.contains("You chose Raise (re-raise), the best action."),
+            "{reveal}"
+        );
+        assert_eq!(ui.queue().get(&id).unwrap().correct, 1);
+
+        // An unopened-pot chart spot keeps the plain label.
+        let mut queue = ReviewQueue::default();
+        chart_item(&mut queue, 12);
+        let mut ui = LearnUi::with(queue, placed(), DAY);
+        ui.key(KeyCode::Enter, &store);
+        let spot = text(&ui);
+        assert!(
+            spot.contains("[3] Raise\n") || spot.contains("[3] Raise "),
+            "{spot}"
+        );
+        assert!(!spot.contains("re-raise"), "{spot}");
+        let _ = std::fs::remove_dir_all(&store.root);
     }
 
     #[test]
