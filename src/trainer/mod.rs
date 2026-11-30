@@ -2,6 +2,7 @@
 pub mod chart;
 pub mod coaching;
 pub mod drills;
+pub mod equity;
 pub mod evaluation;
 pub mod facts;
 pub mod grade;

@@ -78,6 +78,149 @@ pub fn evaluate_best_five(
     best
 }
 
+/// A compact, allocation-free showdown value for five to seven cards.
+///
+/// Higher values beat lower values and equal values tie. The ordering is the
+/// same as comparing `evaluate_hand` results by `(rank, kickers)`, which is how
+/// showdowns are settled; the tests below check this over a large seeded
+/// sample. The category sits in bits 20..24 and up to five kicker ranks follow
+/// in four-bit groups, strongest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HandValue(u32);
+
+impl HandValue {
+    pub fn category(self) -> HandRank {
+        match self.0 >> 20 {
+            0 => HandRank::HighCard,
+            1 => HandRank::Pair,
+            2 => HandRank::TwoPair,
+            3 => HandRank::ThreeOfAKind,
+            4 => HandRank::Straight,
+            5 => HandRank::Flush,
+            6 => HandRank::FullHouse,
+            7 => HandRank::FourOfAKind,
+            _ => HandRank::StraightFlush,
+        }
+    }
+
+    fn pack(category: HandRank, kickers: &[u32]) -> Self {
+        let mut value = (category as u32) << 20;
+        for (index, kicker) in kickers.iter().take(5).enumerate() {
+            value |= kicker << (16 - 4 * index);
+        }
+        Self(value)
+    }
+}
+
+/// One bit per card: bit `16 * suit + rank`, with ranks numbered 2 to 14.
+/// Distinct cards never share a bit, so `a & b != 0` means the sets collide.
+pub fn card_bit(card: Card) -> u64 {
+    let suit = match card.suit {
+        super::deck::Suit::Spades => 0,
+        super::deck::Suit::Hearts => 1,
+        super::deck::Suit::Diamonds => 2,
+        super::deck::Suit::Clubs => 3,
+    };
+    1u64 << (16 * suit + card.rank as u32)
+}
+
+pub fn cards_bits(cards: &[Card]) -> u64 {
+    cards.iter().fold(0, |bits, card| bits | card_bit(*card))
+}
+
+/// Fast showdown value of five to seven distinct cards.
+pub fn hand_value(cards: &[Card]) -> HandValue {
+    debug_assert!((5..=7).contains(&cards.len()));
+    hand_value_from_bits(cards_bits(cards))
+}
+
+/// Fast showdown value of a card set built with [`card_bit`]. The set must
+/// hold five to seven distinct cards. With at most seven cards a flush rules
+/// out four of a kind and a full house, so the flush test can come first.
+pub fn hand_value_from_bits(bits: u64) -> HandValue {
+    debug_assert!((5..=7).contains(&bits.count_ones()));
+    let suits = [
+        (bits & 0xFFFF) as u32,
+        ((bits >> 16) & 0xFFFF) as u32,
+        ((bits >> 32) & 0xFFFF) as u32,
+        ((bits >> 48) & 0xFFFF) as u32,
+    ];
+    for suit in suits {
+        if suit.count_ones() >= 5 {
+            if let Some(high) = straight_high_bit(suit) {
+                return HandValue::pack(HandRank::StraightFlush, &[high]);
+            }
+            return HandValue::pack(HandRank::Flush, &top_ranks(suit, 5));
+        }
+    }
+    let [s0, s1, s2, s3] = suits;
+    let any = s0 | s1 | s2 | s3;
+    let four = s0 & s1 & s2 & s3;
+    let three_plus = (s0 & s1 & s2) | (s0 & s1 & s3) | (s0 & s2 & s3) | (s1 & s2 & s3);
+    let two_plus = (s0 & s1) | (s0 & s2) | (s0 & s3) | (s1 & s2) | (s1 & s3) | (s2 & s3);
+    if four != 0 {
+        let quad = highest(four);
+        let kicker = highest(any & !(1 << quad));
+        return HandValue::pack(HandRank::FourOfAKind, &[quad, kicker]);
+    }
+    if three_plus != 0 {
+        let trips = highest(three_plus);
+        let paired = two_plus & !(1 << trips);
+        if paired != 0 {
+            return HandValue::pack(HandRank::FullHouse, &[trips, highest(paired)]);
+        }
+    }
+    if let Some(high) = straight_high_bit(any) {
+        return HandValue::pack(HandRank::Straight, &[high]);
+    }
+    if three_plus != 0 {
+        let trips = highest(three_plus);
+        let rest = top_ranks(any & !(1 << trips), 2);
+        return HandValue::pack(HandRank::ThreeOfAKind, &[trips, rest[0], rest[1]]);
+    }
+    if two_plus.count_ones() >= 2 {
+        let high = highest(two_plus);
+        let low = highest(two_plus & !(1 << high));
+        let kicker = highest(any & !(1 << high) & !(1 << low));
+        return HandValue::pack(HandRank::TwoPair, &[high, low, kicker]);
+    }
+    if two_plus != 0 {
+        let pair = highest(two_plus);
+        let rest = top_ranks(any & !(1 << pair), 3);
+        return HandValue::pack(HandRank::Pair, &[pair, rest[0], rest[1], rest[2]]);
+    }
+    HandValue::pack(HandRank::HighCard, &top_ranks(any, 5))
+}
+
+fn highest(mask: u32) -> u32 {
+    debug_assert!(mask != 0);
+    31 - mask.leading_zeros()
+}
+
+/// The `count` highest ranks in a mask, strongest first, without allocating.
+fn top_ranks(mut mask: u32, count: usize) -> [u32; 5] {
+    let mut ranks = [0; 5];
+    for slot in ranks.iter_mut().take(count) {
+        if mask == 0 {
+            break;
+        }
+        *slot = highest(mask);
+        mask &= !(1 << *slot);
+    }
+    ranks
+}
+
+/// High rank of the best straight in a rank mask, treating the ace as one too.
+fn straight_high_bit(mask: u32) -> Option<u32> {
+    let with_low_ace = mask | ((mask >> 14) & 1) << 1;
+    let runs = with_low_ace
+        & (with_low_ace << 1)
+        & (with_low_ace << 2)
+        & (with_low_ace << 3)
+        & (with_low_ace << 4);
+    (runs != 0).then(|| highest(runs))
+}
+
 fn evaluate_partial(cards: &[Card]) -> HandEvaluation {
     // Handle empty cards case
     if cards.is_empty() {
@@ -575,6 +718,149 @@ mod tests {
         let eval = evaluate_five(&cards);
         // This is just a straight, not a flush (only 4 spades)
         assert_eq!(eval.rank, HandRank::Straight);
+    }
+
+    fn seeded_deals(seed: u64, count: usize, size: usize) -> Vec<Vec<Card>> {
+        use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+        let suits = [Suit::Spades, Suit::Hearts, Suit::Diamonds, Suit::Clubs];
+        let deck: Vec<Card> = suits
+            .iter()
+            .flat_map(|suit| Rank::ALL.map(|rank| Card::new(rank, *suit)))
+            .collect();
+        let mut rng = StdRng::seed_from_u64(seed);
+        (0..count)
+            .map(|_| deck.choose_multiple(&mut rng, size).copied().collect())
+            .collect()
+    }
+
+    fn reference_value(cards: &[Card]) -> HandValue {
+        let evaluation = evaluate_hand(&cards[..2], &cards[2..]);
+        let kickers: Vec<u32> = evaluation.kickers.iter().map(|rank| *rank as u32).collect();
+        assert!(kickers.len() <= 5, "{evaluation:?}");
+        HandValue::pack(evaluation.rank, &kickers)
+    }
+
+    #[test]
+    fn fast_value_matches_the_reference_evaluator_on_seeded_deals() {
+        for size in 5..=7 {
+            let deals = seeded_deals(0x5EED + size as u64, 40_000, size);
+            for cards in &deals {
+                let fast = hand_value(cards);
+                assert_eq!(fast, reference_value(cards), "{cards:?}");
+                assert_eq!(
+                    fast.category(),
+                    evaluate_hand(&cards[..2], &cards[2..]).rank
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_value_orders_hands_like_the_showdown_comparison() {
+        let deals = seeded_deals(77, 20_000, 7);
+        for pair in deals.chunks(2) {
+            let left = evaluate_hand(&pair[0][..2], &pair[0][2..]);
+            let right = evaluate_hand(&pair[1][..2], &pair[1][2..]);
+            let reference = left
+                .rank
+                .cmp(&right.rank)
+                .then_with(|| left.kickers.cmp(&right.kickers));
+            assert_eq!(hand_value(&pair[0]).cmp(&hand_value(&pair[1])), reference);
+        }
+    }
+
+    #[test]
+    fn fast_value_handles_every_category_and_the_wheel() {
+        use Rank::*;
+        use Suit::*;
+        let hand = |cards: &[(Rank, Suit)]| {
+            hand_value(
+                &cards
+                    .iter()
+                    .map(|(rank, suit)| Card::new(*rank, *suit))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let cases = [
+            (
+                hand(&[
+                    (Ace, Hearts),
+                    (Two, Hearts),
+                    (Three, Hearts),
+                    (Four, Hearts),
+                    (Five, Hearts),
+                    (King, Clubs),
+                    (King, Spades),
+                ]),
+                HandRank::StraightFlush,
+            ),
+            (
+                hand(&[
+                    (Nine, Hearts),
+                    (Nine, Clubs),
+                    (Nine, Spades),
+                    (Nine, Diamonds),
+                    (Two, Hearts),
+                    (Three, Clubs),
+                    (Four, Spades),
+                ]),
+                HandRank::FourOfAKind,
+            ),
+            (
+                hand(&[
+                    (Nine, Hearts),
+                    (Nine, Clubs),
+                    (Nine, Spades),
+                    (Two, Diamonds),
+                    (Two, Hearts),
+                    (Two, Clubs),
+                    (Four, Spades),
+                ]),
+                HandRank::FullHouse,
+            ),
+            (
+                hand(&[
+                    (Ace, Spades),
+                    (Two, Hearts),
+                    (Three, Clubs),
+                    (Four, Diamonds),
+                    (Five, Spades),
+                    (King, Clubs),
+                    (Queen, Hearts),
+                ]),
+                HandRank::Straight,
+            ),
+            (
+                hand(&[
+                    (Ace, Spades),
+                    (Ace, Hearts),
+                    (King, Clubs),
+                    (King, Diamonds),
+                    (Queen, Spades),
+                    (Queen, Clubs),
+                    (Two, Hearts),
+                ]),
+                HandRank::TwoPair,
+            ),
+        ];
+        for (value, category) in cases {
+            assert_eq!(value.category(), category);
+        }
+        let wheel = hand(&[
+            (Ace, Spades),
+            (Two, Hearts),
+            (Three, Clubs),
+            (Four, Diamonds),
+            (Five, Spades),
+        ]);
+        let six_high = hand(&[
+            (Six, Spades),
+            (Two, Hearts),
+            (Three, Clubs),
+            (Four, Diamonds),
+            (Five, Spades),
+        ]);
+        assert!(six_high > wheel);
     }
 
     #[test]
