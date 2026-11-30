@@ -63,7 +63,7 @@ struct Args {
     /// Print private storage location and cumulative progress, without launching a table.
     #[arg(long)]
     stats: bool,
-    /// Run a three-question offline practice set and exit.
+    /// Run an offline practice set (three questions; ten for hand-chart topics) and exit.
     #[arg(long, value_enum)]
     drill: Option<DrillTopic>,
     /// Practice a local heads-up river decision against explicit ranges and bet sizes.

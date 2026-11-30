@@ -1,5 +1,6 @@
 //! Deterministic teaching rules built only from a frozen pre-decision observation.
 //! These are reviewed heuristics, not equity, EV, or solver output.
+use super::chart::{self, HandClass};
 use super::facts::{Decision, Feedback, Observation};
 use crate::bot::draws::detect_draws;
 use crate::game::{
@@ -57,6 +58,42 @@ pub fn table_position(o: &Observation) -> TablePosition {
     }
 }
 
+/// The baseline-chart seat for an unopened-pot decision, or `None` for the big
+/// blind, which never opens an unopened pot. The button (including the heads-up
+/// button, which also posts the small blind) maps to BTN; the small blind to SB;
+/// other seats by distance from the button (one seat before it is CO, two is
+/// HJ, and three or more is UTG, so tables larger than six use the UTG range
+/// for every early seat).
+pub fn chart_position(o: &Observation) -> Option<chart::Position> {
+    if o.actor == o.button {
+        return Some(chart::Position::Btn);
+    }
+    if o.actor == o.small_blind {
+        return Some(chart::Position::Sb);
+    }
+    if o.actor == o.big_blind {
+        return None;
+    }
+    let active: Vec<_> = o
+        .seats
+        .iter()
+        .filter(|s| s.participation != HandParticipation::NotDealt)
+        .map(|s| s.seat)
+        .collect();
+    let button_index = active.iter().position(|s| *s == o.button).unwrap_or(0);
+    let actor_index = active.iter().position(|s| *s == o.actor).unwrap_or(0);
+    let distance_to_button = (button_index + active.len() - actor_index) % active.len().max(1);
+    Some(match distance_to_button {
+        0 => chart::Position::Btn,
+        1 => chart::Position::Co,
+        2 => chart::Position::Hj,
+        _ => chart::Position::Utg,
+    })
+}
+
+/// Starting-hand bands used when the pot is not unopened (facing a raise or
+/// limpers) and for the big blind. Unopened-pot advice reads the baseline chart
+/// in [`chart`] instead, so the coach and the hand-chart drill agree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PreflopBand {
     Fold,
@@ -143,7 +180,6 @@ pub fn feedback(d: &Decision) -> Feedback {
     }
     let o = &d.observation;
     let band = preflop_band(o);
-    let pos = table_position(o);
     let raised = has_prior_raise(o);
     let limped = !raised && has_prior_limp(o);
     let action = action_kind(&d.accepted_action);
@@ -161,26 +197,34 @@ pub fn feedback(d: &Decision) -> Feedback {
             _ => ("uncertain", "Preflop after limpers", format!("Prior callers mean this is not an unopened pot. Weigh position, {}, and {} before adding chips.",price_description(d),stack_description(d)), Some("fold".into())),
         }
     } else {
-        let required = match pos {
-            TablePosition::Early => PreflopBand::Strong,
-            TablePosition::Middle => PreflopBand::Open,
-            TablePosition::Late => PreflopBand::LateOpen,
-            TablePosition::SmallBlind => PreflopBand::Open,
-            TablePosition::BigBlind => PreflopBand::LateOpen,
+        // Unopened pot: the baseline chart decides, except for the big blind,
+        // which the chart does not cover and keeps the older band rule.
+        let class = HandClass::from_cards(o.hole_cards[0], o.hole_cards[1]);
+        let (in_range, position, guide, reason) = match chart_position(o) {
+            Some(seat) => (
+                chart::category(seat, class).raises(),
+                seat.phrase(),
+                "the baseline opening chart",
+                format!(" {}", chart::reason(seat, class)),
+            ),
+            None => (
+                band >= PreflopBand::LateOpen,
+                "the big blind",
+                "the local guide",
+                String::new(),
+            ),
         };
-        let position = match pos {
-            TablePosition::Early => "early position",
-            TablePosition::Middle => "middle position",
-            TablePosition::Late => "late position",
-            TablePosition::SmallBlind => "the small blind",
-            TablePosition::BigBlind => "the big blind",
-        };
-        match (band >= required, action) {
-            (true, "raise") => ("reasonable", "Preflop position-aware opening", format!("Raising is a reasonable way to enter an unopened pot with this hand from {position}. The local guide favors playing it for a raise."), None),
-            (false, "fold") => ("reasonable", "Preflop position-aware opening", format!("Folding saves chips with a hand the local guide usually folds from {position}. You can play more hands when fewer players remain behind you."), None),
-            (false, "call" | "raise" | "all-in") => ("reconsider", "Preflop position-aware opening", format!("Consider folding: the local guide treats this hand as too weak to enter from {position}. A specific read on your opponents could change that advice."), Some("fold".into())),
-            _ => ("uncertain", "Preflop position-aware opening", format!("Consider raising: the local guide includes this hand among those to open from {position}. It cannot confidently judge your {action} without knowing your opponents."), if o.legal.min_raise_to.is_some(){Some("raise".into())}else{None}),
+        match (in_range, action) {
+            (true, "raise") => ("reasonable", "Preflop position-aware opening", format!("Raising is a reasonable way to enter an unopened pot with this hand from {position}. {} favors playing it for a raise.{reason}", capitalize(guide)), None),
+            (false, "fold") => ("reasonable", "Preflop position-aware opening", format!("Folding saves chips with a hand {guide} folds from {position}. You can play more hands when fewer players remain behind you.{reason}"), None),
+            (false, "call" | "raise" | "all-in") => ("reconsider", "Preflop position-aware opening", format!("Consider folding: {guide} treats this hand as too weak to enter from {position}. A specific read on your opponents could change that advice.{reason}"), Some("fold".into())),
+            _ => ("uncertain", "Preflop position-aware opening", format!("Consider raising: {guide} includes this hand among those to open from {position}. It cannot confidently judge your {action} without knowing your opponents."), if o.legal.min_raise_to.is_some(){Some("raise".into())}else{None}),
         }
+    };
+    let basis = if !raised && !limped && chart_position(o).is_some() {
+        "OpenFelt baseline opening chart for six-handed, hundred big blind, unopened pots; a reviewed teaching baseline, not a computation."
+    } else {
+        "Agent-reviewed deterministic starting-hand bands; not a numerical strength calculation."
     };
     Feedback {
         version: 1,
@@ -190,13 +234,20 @@ pub fn feedback(d: &Decision) -> Feedback {
         explanation,
         concept: concept.into(),
         assumptions: vec![
-            "Agent-reviewed deterministic starting-hand bands; not a numerical strength calculation."
-                .into(),
+            basis.into(),
             "Opponent ranges and table-specific reads are unknown.".into(),
         ],
         evidence_basis: "heuristic".into(),
         alternative_action: alternative,
     }
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 fn postflop_feedback(d: &Decision) -> Feedback {
@@ -441,6 +492,51 @@ mod tests {
         assert_eq!(feedback(&d).concept, "Preflop facing a raise");
         d.observation.history = vec![(SeatId::new(4).unwrap(), Action::Call(2))];
         assert_eq!(feedback(&d).concept, "Preflop after limpers");
+    }
+    #[test]
+    fn unopened_pot_coaching_agrees_with_the_baseline_chart() {
+        use crate::trainer::provider::validate_feedback;
+        let mut d = decision();
+        let o = &mut d.observation;
+        o.history.clear();
+        o.button = SeatId::new(0).unwrap();
+        o.small_blind = SeatId::new(1).unwrap();
+        o.big_blind = SeatId::new(2).unwrap();
+        let seats = [
+            (3, chart::Position::Utg),
+            (4, chart::Position::Hj),
+            (5, chart::Position::Co),
+            (0, chart::Position::Btn),
+            (1, chart::Position::Sb),
+        ];
+        let raise = Action::Raise(d.observation.legal.min_raise_to.unwrap_or(6));
+        for (seat, position) in seats {
+            d.observation.actor = SeatId::new(seat).unwrap();
+            assert_eq!(chart_position(&d.observation), Some(position));
+            for class in HandClass::all() {
+                let suit = |first: bool| match (class.kind, first) {
+                    (chart::HandKind::Suited, _) | (_, true) => Suit::Spades,
+                    _ => Suit::Hearts,
+                };
+                d.observation.hole_cards = vec![
+                    Card::new(class.hi, suit(true)),
+                    Card::new(class.lo, suit(false)),
+                ];
+                let opens = chart::category(position, class).raises();
+                d.accepted_action = raise;
+                let f = feedback(&d);
+                let expected = if opens { "reasonable" } else { "reconsider" };
+                assert_eq!(f.assessment, expected, "{class} from {}", position.short());
+                assert!(validate_feedback(&f, &d).is_ok(), "{}", f.explanation);
+                d.accepted_action = Action::Fold;
+                let f = feedback(&d);
+                let expected = if opens { "uncertain" } else { "reasonable" };
+                assert_eq!(f.assessment, expected, "{class} fold {}", position.short());
+                assert!(validate_feedback(&f, &d).is_ok(), "{}", f.explanation);
+            }
+        }
+        d.observation.actor = SeatId::new(2).unwrap();
+        assert_eq!(chart_position(&d.observation), None);
     }
     #[test]
     fn postflop_guidance_uses_made_hand_draw_and_price_without_invented_numbers() {

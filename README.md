@@ -66,11 +66,15 @@ openfelt --drill starting-hands
 openfelt --drill position
 openfelt --drill calling-prices
 openfelt --drill value-betting
+openfelt --drill hand-chart
+openfelt --drill hand-chart-warmup
 openfelt --save-settings
 openfelt --stats
 ```
 
-The four drill topics each draw three questions from a larger local set, explain every answer, accept listed defensible alternatives, and persist attempts and accepted answers separately from ordinary hand/concept exposure. A recommendation appears after at least two completed sets, after three local "reconsider" assessments of the same supported concept, or from a bookmarked decision whose saved concept maps to a drill. One uncertain decision is not treated as a weakness. These exercises teach reviewed categorical rules rather than universal strategy.
+`--drill hand-chart` deals ten hands, each with a seat (UTG, hijack, cutoff, button or small blind) in an unopened six-handed pot at 100 big blinds. Type `1` (raise, and keep playing if re-raised), `2` (raise if no one has raised yet) or `3` (fold), then Enter. The reply shows the chart answer, a chart grade, one sentence of reason, and the 13x13 chart with your hand in brackets. The chart is the **OpenFelt baseline, not solver output**: an in-repo opening chart authored from general opening conventions (about 15% of hands raised under the gun, 19% hijack, 27% cutoff, 45% button and 39% small blind). The local coach reads the same chart for unopened-pot preflop decisions. `--drill hand-chart-warmup` uses a simplified warm-up chart instead: pairs and suited hands only, ignoring position, with four answers (playable; playable to an extent; playable until the first raise; unplayable, check/fold only). Hands in both chart drills are drawn evenly across the chart's cells, so pairs and suited hands come up more often than at a real table.
+
+The other four drill topics each draw three questions from a larger local set, explain every answer, accept listed defensible alternatives, and persist attempts and accepted answers separately from ordinary hand/concept exposure. A recommendation appears after at least two completed sets, after three local "reconsider" assessments of the same supported concept, or from a bookmarked decision whose saved concept maps to a drill. One uncertain decision is not treated as a weakness. These exercises teach reviewed categorical rules rather than universal strategy.
 
 `fundamentals`, `recreational`, and `competent` remain **heuristic profiles**, not independently rated skill levels or GTO opponents. `--opponent-style tight|balanced|loose` changes range width and bluff/call tendencies, while `--opponent-difficulty beginner|practiced` changes decision consistency independently. Ranges account for position and prior raises; postflop policy recognizes made hands and basic flush/open-ended draws and varies sizing. Opponents receive only their own cards and public data with separate random generators. Behavioral fixtures verify reproducibility and legal completion, but no claim of human-equivalent skill is made.
 

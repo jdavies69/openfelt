@@ -380,7 +380,7 @@ fn draw_practice(
             ),
             "Reviewed categorical heuristic; this is not a replayed solver result.".into(),
             String::new(),
-            question.prompt.into(),
+            question.prompt.to_string(),
         ];
         for (index, choice) in question.choices.iter().enumerate() {
             lines.push(format!(
