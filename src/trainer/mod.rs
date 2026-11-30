@@ -3,6 +3,7 @@ pub mod coaching;
 pub mod drills;
 pub mod evaluation;
 pub mod facts;
+pub mod grade;
 pub mod live_solver;
 #[cfg(target_os = "macos")]
 pub mod macos_credentials;
