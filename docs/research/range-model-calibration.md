@@ -517,3 +517,25 @@ Calibration, river (last completed-street action: bet/raise), 5848 samples:
 | trips or set | 0.092 | 0.128 | 0.083 |
 | straight or flush | 0.101 | 0.143 | 0.075 |
 | full house+ | 0.124 | 0.143 | 0.062 |
+
+## Rerun after current-street narrowing (model v2), 2026-11-30
+
+Command: `cargo run --release --bin range_calibration -- --hands 5000 --seed 1`
+(5,000 hands, 141,982 predictions). Note: the harness's "ignored by the model"
+column labels predate v2; v2 now uses current-street actions.
+
+| Street | v1 bits over uniform (20,000 hands) | v2 bits over uniform (5,000 hands) |
+|---|---:|---:|
+| Preflop | +0.031 ± 0.001 | +0.053 ± 0.002 |
+| Flop | +0.220 ± 0.002 | +0.266 ± 0.006 |
+| Turn | +0.250 ± 0.003 | +0.310 ± 0.007 |
+| River | +0.291 ± 0.003 | +0.338 ± 0.009 |
+
+The largest miscalibration remains: after a bet or raise on the turn the model
+puts 0.297 on air versus 0.062 observed, and 0.260 on two pair or better versus
+0.521 observed (river: 0.196 vs 0.028 air, 0.310 vs 0.530 two pair).
+
+Consequence for grading (interpretation): facing a bet, modeled equity is too
+high, so Estimate grades are lenient on calls and can wrongly penalize correct
+folds. Fold grades from the Estimate source should not be trusted until the
+action likelihood is fitted (recommendation 2 above).
