@@ -264,6 +264,37 @@ mod tests {
     }
 
     #[test]
+    fn old_decision_records_load_and_graded_records_roundtrip() {
+        use crate::trainer::{
+            facts::{Decision, Feedback},
+            grade::GradeOutcome,
+        };
+        #[derive(serde::Deserialize, serde::Serialize)]
+        struct Line {
+            decision: Decision,
+            feedback: Feedback,
+        }
+        let text = include_str!("../../tests/fixtures/storage/decision_v1.jsonl");
+        assert!(!text.contains("graded"));
+        let old: Line = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(old.feedback.graded, None);
+        assert_eq!(old.decision.accepted_action, Action::Call(2));
+        // An ungraded record serializes exactly as before.
+        let again: serde_json::Value = serde_json::to_value(&old).unwrap();
+        assert_eq!(
+            again,
+            serde_json::from_str::<serde_json::Value>(text).unwrap()
+        );
+        let mut graded = old;
+        graded.feedback.graded = Some(GradeOutcome::Graded(
+            GradedDecision::from_ev_loss(Source::Estimate, 3.0, 50).unwrap(),
+        ));
+        let text = serde_json::to_string(&graded).unwrap();
+        let back: Line = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.feedback.graded, graded.feedback.graded);
+    }
+
+    #[test]
     fn review_queue_and_skills_persist_privately_and_preserve_bad_files() {
         let store = temp_store();
         assert_eq!(store.review_queue().unwrap(), ReviewQueue::default());

@@ -5,7 +5,7 @@ use ratatui::{backend::TestBackend, Terminal};
 use serde_json::json;
 use terminal_poker::trainer::{
     facts::local_feedback,
-    hero,
+    grader, hero,
     storage::Settings,
     table_ui::{self, RaiseView, TableMode, TableRenderState},
     tui::{
@@ -329,6 +329,18 @@ fn capture(
                 )
             })
         });
+    let grade_lines = session
+        .coaching
+        .as_ref()
+        .map(|decision| {
+            let table = grader::grade_table(decision);
+            grader::panel_lines(
+                Some(&table.outcome),
+                table.equity.as_ref(),
+                decision.observation.big_blind_chips,
+            )
+        })
+        .unwrap_or_default();
     let mut terminal = Terminal::new(TestBackend::new(width, height))?;
     terminal.draw(|frame| {
         table_ui::render(
@@ -349,6 +361,7 @@ fn capture(
                     .map(|feedback| table_ui::ReviewTone::from_assessment(&feedback.assessment)),
                 guidance_source: feedback.as_ref().map(|_| "Local guidance · heuristic"),
                 active_coaching: "local coaching",
+                grade_lines: &grade_lines,
             },
         );
         if let Some((body, title)) = details {

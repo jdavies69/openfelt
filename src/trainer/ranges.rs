@@ -10,10 +10,12 @@
 //!   and any number of active players, for equity estimates.
 //!
 //! Both weight a combination by a position prior times one likelihood per
-//! public action the seat took on streets that are already complete. Each
-//! action is scored only against the board visible on that action's street.
-//! Actions on the current street are not used (the river solver replays them;
-//! the equity view does the same so both stay one model).
+//! public action the seat took. Each action is scored only against the board
+//! visible on that action's street, using one likelihood function.
+//! The solver view counts actions on completed streets only, because the river
+//! solver replays the current street's actions itself. The combination view
+//! also counts the current street's actions, so a bet the hero faces right now
+//! narrows the opponent's range for equity and grading.
 
 use super::facts::{Decision, Observation, PublicAction};
 use crate::game::{
@@ -29,7 +31,8 @@ pub const RANGE_MODEL_VERSION: &str = "public-action-heuristic-v1";
 
 /// Version of the any-street combination model returned by [`opponent_combos`].
 /// It reuses the river weights unchanged and adds card removal for the hero.
-pub const COMBO_MODEL_VERSION: &str = "public-action-heuristic-combos-v1";
+/// `-v2` adds the current street's public actions (`-v1` ignored them).
+pub const COMBO_MODEL_VERSION: &str = "public-action-heuristic-combos-v2";
 
 /// Smallest weight any board-compatible combination keeps, relative to the
 /// heaviest one. No holding is ever ruled out by the heuristic alone.
@@ -144,7 +147,7 @@ pub fn opponent_combos(observation: &Observation, seat: SeatId) -> Result<Oppone
         return Err("Opponent ranges are only modeled for players still in the hand".into());
     }
     let in_position = last_to_act(observation, &active) == seat;
-    let weighted = raw_weights(observation, seat, in_position);
+    let weighted = raw_weights(observation, seat, in_position, Streets::ThroughCurrent);
     let maximum = maximum_weight(&weighted);
     let combos = weighted
         .into_iter()
@@ -179,7 +182,7 @@ pub fn combo_model_assumptions() -> Vec<String> {
     vec![
         format!("Range model: {COMBO_MODEL_VERSION} (weights from {RANGE_MODEL_VERSION})."),
         "Opponent ranges are an explainable teaching heuristic, not a calibrated posterior or GTO range; their accuracy has not been measured yet.".into(),
-        "Weights use a broad preflop position prior and public actions on completed streets only; actions on the current street are not used.".into(),
+        "Weights use a broad preflop position prior and every public action so far, including the current street, so a bet you face narrows that player's range.".into(),
         "Each action is scored only against the board public on that action's street.".into(),
         "The hero's cards only remove impossible combinations; they never change an opponent's weights.".into(),
     ]
@@ -226,18 +229,34 @@ fn street_index(phase: MultiwayPhase) -> u8 {
     }
 }
 
+/// Which of a seat's public actions feed its weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Streets {
+    /// Streets before the decision street only (the river solver view).
+    Completed,
+    /// Completed streets plus the decision street so far (the equity view).
+    ThroughCurrent,
+}
+
 /// Unnormalized weights for every combination compatible with the public
-/// board. Only the seat's actions on streets before the decision street count.
+/// board, from the seat's actions on the streets `streets` selects.
 fn raw_weights(
     observation: &Observation,
     seat: SeatId,
     in_position: bool,
+    streets: Streets,
 ) -> Vec<([Card; 2], f64)> {
     let decision_street = street_index(observation.phase);
     let actions = observation
         .public_history
         .iter()
-        .filter(|action| action.seat == seat && street_index(action.phase) < decision_street)
+        .filter(|action| {
+            action.seat == seat
+                && match streets {
+                    Streets::Completed => street_index(action.phase) < decision_street,
+                    Streets::ThroughCurrent => street_index(action.phase) <= decision_street,
+                }
+        })
         .collect::<Vec<_>>();
     candidate_combos(&observation.board)
         .into_iter()
@@ -269,7 +288,7 @@ fn weighted_range(
     seat: SeatId,
     in_position: bool,
 ) -> (String, Vec<String>) {
-    let mut combos = raw_weights(observation, seat, in_position);
+    let mut combos = raw_weights(observation, seat, in_position, Streets::Completed);
     let maximum = maximum_weight(&combos);
     let mut examples = combos.clone();
     examples.sort_by(|left, right| right.1.total_cmp(&left.1));
@@ -668,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn current_street_actions_do_not_change_combo_weights() {
+    fn current_street_actions_change_combo_weights_but_not_solver_ranges() {
         let mut turn = observation();
         turn.phase = MultiwayPhase::Turn;
         turn.board.truncate(4);
@@ -682,16 +701,76 @@ mod tests {
             action: Action::Bet(12),
             wager_after: 12,
         });
-        assert_eq!(baseline, opponent_combos(&with_turn_bet, seat(1)).unwrap());
-        // A completed-street action does change the weights.
-        let mut with_flop_bet = turn.clone();
-        with_flop_bet.public_history.push(PublicAction {
-            phase: MultiwayPhase::Flop,
-            seat: seat(1),
-            action: Action::Bet(4),
-            wager_after: 4,
+        assert_ne!(baseline, opponent_combos(&with_turn_bet, seat(1)).unwrap());
+        // The hero's own current-street action never reweights the opponent.
+        let mut with_hero_check = turn.clone();
+        with_hero_check.public_history.push(PublicAction {
+            phase: MultiwayPhase::Turn,
+            seat: seat(0),
+            action: Action::Check,
+            wager_after: 0,
         });
-        assert_ne!(baseline, opponent_combos(&with_flop_bet, seat(1)).unwrap());
+        assert_eq!(
+            baseline,
+            opponent_combos(&with_hero_check, seat(1)).unwrap()
+        );
+        // The solver's root ranges still ignore the current street.
+        let river = observation();
+        let mut river_bet = river.clone();
+        river_bet.public_history.push(PublicAction {
+            phase: MultiwayPhase::River,
+            seat: seat(1),
+            action: Action::Bet(30),
+            wager_after: 30,
+        });
+        assert_eq!(
+            ranges_from_observation(&river).unwrap(),
+            ranges_from_observation(&river_bet).unwrap()
+        );
+        assert_ne!(
+            opponent_combos(&river, seat(1)).unwrap(),
+            opponent_combos(&river_bet, seat(1)).unwrap()
+        );
+    }
+
+    /// Weighted share of the range holding two pair or better on the board.
+    fn strong_share(observation: &Observation, combos: &OpponentCombos) -> f64 {
+        let mut strong = 0.0;
+        let mut total = 0.0;
+        for combo in &combos.combos {
+            total += combo.weight;
+            if evaluate_hand(&combo.cards, &observation.board).rank
+                >= crate::game::hand::HandRank::TwoPair
+            {
+                strong += combo.weight;
+            }
+        }
+        strong / total
+    }
+
+    #[test]
+    fn facing_a_large_bet_narrows_toward_stronger_made_hands() {
+        let river = observation();
+        let mut checked = river.clone();
+        checked.public_history.push(PublicAction {
+            phase: MultiwayPhase::River,
+            seat: seat(1),
+            action: Action::Check,
+            wager_after: 0,
+        });
+        let mut big_bet = river.clone();
+        big_bet.public_history.push(PublicAction {
+            phase: MultiwayPhase::River,
+            seat: seat(1),
+            action: Action::Bet(40),
+            wager_after: 40,
+        });
+        let after_check = strong_share(&checked, &opponent_combos(&checked, seat(1)).unwrap());
+        let after_bet = strong_share(&big_bet, &opponent_combos(&big_bet, seat(1)).unwrap());
+        assert!(
+            after_bet > after_check * 1.5,
+            "bet {after_bet:.3} vs check {after_check:.3}"
+        );
     }
 
     #[test]

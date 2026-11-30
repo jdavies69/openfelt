@@ -6,6 +6,7 @@ pub mod equity;
 pub mod evaluation;
 pub mod facts;
 pub mod grade;
+pub mod grader;
 pub mod live_solver;
 #[cfg(target_os = "macos")]
 pub mod macos_credentials;
@@ -19,6 +20,7 @@ pub mod skills;
 pub mod solver;
 pub mod solver_ui;
 pub mod storage;
+pub mod table_grades;
 pub mod table_ui;
 pub mod tui;
 pub mod update;
@@ -234,7 +236,9 @@ impl Session {
         if record.decision != *decision {
             return false;
         }
+        let graded = record.feedback.graded.take();
         record.feedback = feedback.clone();
+        record.feedback.graded = record.feedback.graded.take().or(graded);
         true
     }
     /// Attach asynchronous review only to its immutable accepted decision.
@@ -255,7 +259,40 @@ impl Session {
                 {
                     return false;
                 }
+                // A grade attached earlier stays with the decision record.
+                let graded = record.feedback.graded.take();
                 record.feedback = feedback.clone();
+                record.feedback.graded = record.feedback.graded.take().or(graded);
+                return true;
+            }
+        }
+        false
+    }
+    /// Attach a five-tier grade to its decision record, in the paused hand or
+    /// a completed one. A solver grade is never replaced by another source.
+    pub fn record_grade(
+        &mut self,
+        hand_id: u64,
+        revision: u64,
+        outcome: &grade::GradeOutcome,
+    ) -> bool {
+        let records = self.replay_decisions.iter_mut().chain(
+            self.replay_ready
+                .iter_mut()
+                .flat_map(|hand| hand.decisions.iter_mut()),
+        );
+        for record in records {
+            let observation = &record.decision.observation;
+            if observation.hand_id == hand_id && observation.revision == revision {
+                if grade::is_solver(record.feedback.graded.as_ref())
+                    && !grade::is_solver(Some(outcome))
+                {
+                    return false;
+                }
+                if record.feedback.graded.as_ref() == Some(outcome) {
+                    return false;
+                }
+                record.feedback.graded = Some(outcome.clone());
                 return true;
             }
         }

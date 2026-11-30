@@ -649,6 +649,7 @@ pub fn validate_feedback(f: &Feedback, d: &Decision) -> Result<(), String> {
     }
     if !["uncertain", "reasonable", "reconsider"].contains(&f.assessment.as_str())
         || f.evidence_basis != "heuristic"
+        || f.graded.is_some()
         || f.assumptions.len() > 8
         || f.explanation.is_empty()
         || f.concept.is_empty()

@@ -84,6 +84,9 @@ pub struct TableRenderState<'a> {
     pub review_tone: Option<ReviewTone>,
     pub guidance_source: Option<&'a str>,
     pub active_coaching: &'a str,
+    /// Grade panel lines shown above the teaching while paused (Learn pace):
+    /// grade headline, equity sentence, what beats you. Empty hides it.
+    pub grade_lines: &'a [String],
 }
 
 pub fn render(frame: &mut Frame<'_>, state: &TableRenderState<'_>) {
@@ -110,11 +113,19 @@ pub fn render(frame: &mut Frame<'_>, state: &TableRenderState<'_>) {
         shell_height,
     );
     let paused = state.mode == TableMode::Paused;
+    // The grade panel takes rows from the table only above 30 rows, so the
+    // seats keep their full stage; at 80 x 30 the teaching below it is
+    // shortened instead (? still shows all of it).
+    let grade_rows = if paused {
+        (state.grade_lines.len().min(MAX_GRADE_LINES) as u16).min(shell_height.saturating_sub(30))
+    } else {
+        0
+    };
     let rows = if paused {
         Layout::vertical([
             Constraint::Length(3),
             Constraint::Min(14),
-            Constraint::Length(8),
+            Constraint::Length(8 + grade_rows),
             Constraint::Length(1),
         ])
         .split(shell)
@@ -225,6 +236,9 @@ pub fn render_settings_panel(
     );
 }
 
+/// Grade panel rows; at 80 x 30 the table keeps its 14-row minimum.
+pub const MAX_GRADE_LINES: usize = 3;
+
 fn render_coaching(frame: &mut Frame<'_>, state: &TableRenderState<'_>, area: Rect) {
     let title = state.notice_title.unwrap_or("REVIEW");
     let (badge, color) = match state.review_tone.unwrap_or(ReviewTone::Uncertain) {
@@ -241,8 +255,41 @@ fn render_coaching(frame: &mut Frame<'_>, state: &TableRenderState<'_>, area: Re
             format!(" {title} "),
             Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
         ));
-    let inner = block.inner(rows[0]);
+    let mut inner = block.inner(rows[0]);
     frame.render_widget(block, rows[0]);
+    // Keep at least two teaching rows below the grade panel.
+    let shown = state
+        .grade_lines
+        .len()
+        .min(MAX_GRADE_LINES)
+        .min(usize::from(inner.height.saturating_sub(2)));
+    let grade_lines = &state.grade_lines[..shown];
+    if !grade_lines.is_empty() {
+        let split = Layout::vertical([
+            Constraint::Length(grade_lines.len() as u16),
+            Constraint::Min(0),
+        ])
+        .split(inner);
+        let area = Rect {
+            x: split[0].x + 1,
+            width: split[0].width.saturating_sub(1),
+            ..split[0]
+        };
+        let lines = grade_lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| {
+                let style = if index == 0 {
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(TEXT)
+                };
+                Line::from(Span::styled(clip_line(line, area.width), style))
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(lines), area);
+        inner = split[1];
+    }
     let copy = state.notice.unwrap_or(state.status);
     let receipt = copy
         .lines()
@@ -256,11 +303,19 @@ fn render_coaching(frame: &mut Frame<'_>, state: &TableRenderState<'_>, area: Re
         .lines()
         .find(|line| line.starts_with("CONSIDER"))
         .unwrap_or("");
+    // Full teaching needs five rows; with fewer, drop the receipt (the frozen
+    // table shows it), then shorten WHY, then drop CONSIDER.
+    let (show_receipt, why_rows, show_consider) = match inner.height {
+        0..=2 => (false, 1, false),
+        3 => (false, 1, true),
+        4 => (false, 2, true),
+        _ => (true, 2, true),
+    };
     let fields = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(2),
-        Constraint::Length(1),
+        Constraint::Length(u16::from(show_receipt)),
+        Constraint::Length(why_rows),
+        Constraint::Length(u16::from(show_consider)),
     ])
     .split(inner);
     frame.render_widget(
@@ -287,7 +342,8 @@ fn render_coaching(frame: &mut Frame<'_>, state: &TableRenderState<'_>, area: Re
         fields[1],
     );
     frame.render_widget(
-        Paragraph::new(wrapped_excerpt(why, fields[2].width, 2)).style(Style::default().fg(TEXT)),
+        Paragraph::new(wrapped_excerpt(why, fields[2].width, usize::from(why_rows)))
+            .style(Style::default().fg(TEXT)),
         fields[2],
     );
     frame.render_widget(
@@ -305,6 +361,22 @@ fn render_coaching(frame: &mut Frame<'_>, state: &TableRenderState<'_>, area: Re
             ),
         rows[1],
     );
+}
+
+/// One line clipped to `width` cells with an ellipsis, spacing kept.
+fn clip_line(line: &str, width: u16) -> String {
+    let width = usize::from(width);
+    if Line::from(line).width() <= width {
+        return line.to_string();
+    }
+    let mut clipped = String::new();
+    for character in line.chars() {
+        if Line::from(format!("{clipped}{character}…").as_str()).width() > width {
+            break;
+        }
+        clipped.push(character);
+    }
+    format!("{}…", clipped.trim_end())
 }
 
 fn wrapped_excerpt(copy: &str, width: u16, max_lines: usize) -> String {
@@ -1515,6 +1587,7 @@ mod tests {
             review_tone: tone,
             guidance_source: Some("heuristic guidance"),
             active_coaching: "local coaching",
+            grade_lines: &[],
         };
         let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
         terminal.draw(|frame| render(frame, &state)).unwrap();
@@ -1642,6 +1715,7 @@ mod tests {
                 notice: Some("BEFORE ACTION you checked\nWHY a careful check controls the pot\nCONSIDER a bet"),
                 raise: None, hand_label: Some("Broadway straight"), review_tone: Some(ReviewTone::Good),
                 guidance_source: Some("solver review"), active_coaching: "local review",
+                grade_lines: &[],
             };
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| render(frame, &state)).unwrap();
