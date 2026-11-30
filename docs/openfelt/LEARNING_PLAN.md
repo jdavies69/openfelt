@@ -140,6 +140,7 @@ correct. A grade is only issued when the solve converged within limits.
 | Spot | Source label | Method | Confidence it is feasible |
 |---|---|---|---|
 | Preflop | `Chart` | Compare the action with the app's position-aware chart. Tier comes from how far the hand is from the boundary, not from an EV number | High |
+| Preflop, facing exactly one standard open raise | `Chart` | Compare the action with the facing-one-raise ("vs open") chart in `src/trainer/vs_open.rs`: re-raise, call or fold by your seat and the opener's. Tier rules as above. Limpers, callers, several raises and large opens stay "Not graded" | Shipped |
 | Postflop, heads-up, river | `Solver` | Existing live solver | High (already shipped) |
 | Postflop, heads-up, turn | `Solver` | Extend the live solver one street | Moderate. The repo's only timing (14 ms) used five-combination ranges; realistic ranges are untested |
 | Postflop, heads-up, flop | `Solver` | Background solve with a larger budget that attaches late, as river review already can; or a precomputed library (phase 6) | Low until benchmarked. Flop trees may exceed the current 128 MB / 5 s limits by a wide margin |

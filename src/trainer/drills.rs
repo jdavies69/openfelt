@@ -7,11 +7,16 @@
 //! suits. Uniform classes show every cell of the chart equally often, so pairs
 //! and suited hands appear more often than they are dealt at a table. The
 //! warm-up draws only from its 13 pairs and 78 suited classes.
+//!
+//! The facing-raise topic is generated the same way from the vs-open chart in
+//! [`super::vs_open`]: a seat uniformly from HJ, CO, BTN, SB and BB, then an
+//! opener uniformly from the seats before it, then a hand class uniformly.
 use super::{
     chart::{self, Category, HandClass, HandKind, Position, WarmupCategory},
     grade::{Grade, GradedDecision},
     skills::{Check, CheckKind, SkillMap, Subskill},
     storage::{DrillProgress, Progress},
+    vs_open::{self, Response},
 };
 use crate::game::deck::{Card, Suit};
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
@@ -35,6 +40,8 @@ pub enum DrillTopic {
     HandChart,
     /// The simplified warm-up chart: pairs and suited hands, no position.
     HandChartWarmup,
+    /// Facing one open raise: re-raise, call or fold (OpenFelt baseline).
+    FacingRaise,
 }
 impl DrillTopic {
     pub fn title(self) -> &'static str {
@@ -45,17 +52,19 @@ impl DrillTopic {
             Self::ValueBetting => "value betting",
             Self::HandChart => "hand chart",
             Self::HandChartWarmup => "hand chart (warm-up)",
+            Self::FacingRaise => "facing a raise",
         }
     }
 
     /// Every topic, in the order shown by `--stats`.
-    pub const ALL: [DrillTopic; 6] = [
+    pub const ALL: [DrillTopic; 7] = [
         Self::StartingHands,
         Self::Position,
         Self::CallingPrices,
         Self::ValueBetting,
         Self::HandChart,
         Self::HandChartWarmup,
+        Self::FacingRaise,
     ];
 
     /// Key under which drill totals are stored in `progress.json`.
@@ -70,7 +79,10 @@ impl DrillTopic {
 
     /// True for topics whose questions are generated from the chart.
     pub fn is_generated(self) -> bool {
-        matches!(self, Self::HandChart | Self::HandChartWarmup)
+        matches!(
+            self,
+            Self::HandChart | Self::HandChartWarmup | Self::FacingRaise
+        )
     }
 
     /// Questions per `--drill` set.
@@ -93,11 +105,16 @@ pub enum ChartSpot {
     Warmup {
         cards: [Card; 2],
     },
+    /// Facing one open raise, from the vs-open chart.
+    VsOpen {
+        spot: vs_open::Spot,
+        cards: [Card; 2],
+    },
 }
 
 impl ChartSpot {
     pub fn class(self) -> HandClass {
-        let (Self::Seat { cards, .. } | Self::Warmup { cards }) = self;
+        let (Self::Seat { cards, .. } | Self::Warmup { cards } | Self::VsOpen { cards, .. }) = self;
         HandClass::from_cards(cards[0], cards[1])
     }
 }
@@ -115,7 +132,8 @@ pub struct Question {
 pub struct Answer {
     pub accepted: bool,
     pub explanation: Cow<'static, str>,
-    /// Chart grade for position-aware chart questions; `None` elsewhere.
+    /// Chart grade for position-aware and facing-raise chart questions; `None`
+    /// elsewhere.
     pub grade: Option<Grade>,
 }
 pub fn grade(q: &Question, choice: usize) -> Answer {
@@ -123,6 +141,9 @@ pub fn grade(q: &Question, choice: usize) -> Answer {
         Some(spot @ ChartSpot::Seat { position, .. }) => Category::ALL
             .get(choice)
             .map(|chosen| chart::grade(position, spot.class(), *chosen)),
+        Some(chart_spot @ ChartSpot::VsOpen { spot, .. }) => Response::ALL
+            .get(choice)
+            .map(|chosen| vs_open::grade(spot, chart_spot.class(), *chosen)),
         _ => None,
     };
     Answer {
@@ -146,6 +167,11 @@ pub fn reveal_lines(q: &Question) -> Vec<String> {
             lines.extend(chart::warmup_grid_lines(Some(spot.class())));
             lines
         }
+        Some(chart_spot @ ChartSpot::VsOpen { spot, .. }) => {
+            let mut lines = vec![format!("{}: {}", spot.title(), chart::CHART_LABEL)];
+            lines.extend(vs_open::grid_lines(spot, Some(chart_spot.class())));
+            lines
+        }
         None => Vec::new(),
     }
 }
@@ -155,6 +181,7 @@ const SEAT_CHOICES: &[&str] = &[
     "Raise if no one has raised yet",
     "Fold",
 ];
+const VS_OPEN_CHOICES: &[&str] = &["Re-raise (3-bet)", "Call", "Fold"];
 const WARMUP_CHOICES: &[&str] = &[
     "Playable",
     "Playable to an extent",
@@ -205,6 +232,12 @@ pub fn chart_check_id(spot: ChartSpot, seed: u64) -> String {
             format!("chart:{}:{}:{seed}", position.short(), spot.class())
         }
         ChartSpot::Warmup { .. } => format!("chart:warmup:{}:{seed}", spot.class()),
+        ChartSpot::VsOpen { spot: vs, .. } => format!(
+            "vsopen:{}:{}:{}:{seed}",
+            vs.hero().short(),
+            vs.opener().short(),
+            spot.class()
+        ),
     }
 }
 
@@ -234,6 +267,38 @@ fn seat_question(position: Position, cards: [Card; 2]) -> Question {
         )
         .into(),
         spot: Some(ChartSpot::Seat { position, cards }),
+    }
+}
+
+fn vs_open_question(spot: vs_open::Spot, cards: [Card; 2]) -> Question {
+    let class = HandClass::from_cards(cards[0], cards[1]);
+    let correct = vs_open::response(spot, class);
+    let index = Response::ALL
+        .iter()
+        .position(|r| *r == correct)
+        .unwrap_or(2);
+    let opener = spot.opener();
+    Question {
+        prompt: format!(
+            "Position: {}, {} raises first in, everyone else folds\n   {} {}",
+            spot.hero().name(),
+            opener.short(),
+            card_text(cards[0]),
+            card_text(cards[1])
+        )
+        .into(),
+        choices: VS_OPEN_CHOICES,
+        accepted: &ACCEPT_ONE[index],
+        explanation: format!(
+            "{} {} against a raise from {}: {}. {}",
+            hand_text(cards),
+            spot.hero().at(),
+            opener.phrase(),
+            correct.name(),
+            vs_open::reason(spot, class)
+        )
+        .into(),
+        spot: Some(ChartSpot::VsOpen { spot, cards }),
     }
 }
 
@@ -291,6 +356,14 @@ pub fn generate(topic: DrillTopic, seed: u64, count: usize) -> Vec<Question> {
                 let class = warmup[rng.gen_range(0..warmup.len())];
                 warmup_question(deal(class, &mut rng))
             }
+            DrillTopic::FacingRaise => {
+                let hero = vs_open::Hero::ALL[rng.gen_range(0..vs_open::Hero::ALL.len())];
+                let openers = vs_open::Spot::openers(hero);
+                let opener = openers[rng.gen_range(0..openers.len())];
+                let spot = vs_open::Spot::new(hero, opener).expect("opener acts first");
+                let class = classes[rng.gen_range(0..classes.len())];
+                vs_open_question(spot, deal(class, &mut rng))
+            }
             _ => {
                 let position = Position::ALL[rng.gen_range(0..Position::ALL.len())];
                 let class = classes[rng.gen_range(0..classes.len())];
@@ -302,7 +375,7 @@ pub fn generate(topic: DrillTopic, seed: u64, count: usize) -> Vec<Question> {
 
 pub fn questions(topic: DrillTopic) -> Vec<Question> {
     match topic {
- DrillTopic::HandChart | DrillTopic::HandChartWarmup => generate(topic, 0, 20),
+ DrillTopic::HandChart | DrillTopic::HandChartWarmup | DrillTopic::FacingRaise => generate(topic, 0, 20),
  DrillTopic::StartingHands=>vec![
   q("Six-handed, first to enter from early position with 7♣ 2♦. Baseline?", &["Fold","Call","Raise"], &[0], "This reviewed starting band folds weak, disconnected offsuit hands early."),
   q("Six-handed, unopened button with A♠ 8♠. Baseline?", &["Fold","Raise","Only call"], &[1], "A suited ace clears the trainer's late-position opening threshold."),
@@ -411,7 +484,7 @@ fn drill_for(concept: &str) -> Option<(&'static str, &'static str)> {
     match concept {
         "Preflop position-aware opening" => Some(("hand-chart", "hand chart")),
         "Preflop after limpers" => Some(("position", "position")),
-        "Preflop facing a raise" => Some(("starting-hands", "starting hands")),
+        "Preflop facing a raise" => Some(("facing-raise", "facing a raise")),
         "Postflop calling price" => Some(("calling-prices", "calling prices")),
         "Postflop: betting purpose" | "Postflop: value betting" => {
             Some(("value-betting", "value betting"))
@@ -427,7 +500,7 @@ pub fn topic_for_concept(concept: &str) -> Option<DrillTopic> {
     match concept {
         "Preflop position-aware opening" => Some(DrillTopic::HandChart),
         "Preflop after limpers" => Some(DrillTopic::Position),
-        "Preflop facing a raise" => Some(DrillTopic::StartingHands),
+        "Preflop facing a raise" => Some(DrillTopic::FacingRaise),
         "Postflop calling price" => Some(DrillTopic::CallingPrices),
         "Postflop: betting purpose" | "Postflop: value betting" | "Heads-up river action EV" => {
             Some(DrillTopic::ValueBetting)
@@ -457,6 +530,11 @@ pub fn run<R: BufRead, W: Write>(
         DrillTopic::HandChartWarmup => {
             format!("{}.\nKeys 1 to 4, then Enter.", chart::WARMUP_LABEL)
         }
+        DrillTopic::FacingRaise => format!(
+            "{}.\nAssumes {}.\nKeys 1 to 3, then Enter.",
+            chart::CHART_LABEL,
+            vs_open::VS_OPEN_ASSUMPTIONS
+        ),
         _ => "local reviewed heuristics; no solver claims".to_string(),
     };
     if topic.is_generated() {
@@ -762,11 +840,126 @@ mod tests {
         assert_eq!(warm.drills["handchartwarmup"].attempts, 10);
     }
     #[test]
+    fn facing_raise_questions_are_seeded_and_agree_with_the_vs_open_chart() {
+        let spots = |qs: &[Question]| qs.iter().map(|q| q.spot).collect::<Vec<_>>();
+        assert_eq!(
+            spots(&generate(DrillTopic::FacingRaise, 42, 10)),
+            spots(&generate(DrillTopic::FacingRaise, 42, 10))
+        );
+        assert_ne!(
+            spots(&generate(DrillTopic::FacingRaise, 42, 10)),
+            spots(&generate(DrillTopic::FacingRaise, 43, 10))
+        );
+        let mut pairs = std::collections::BTreeSet::new();
+        for q in generate(DrillTopic::FacingRaise, 9, 600) {
+            let Some(chart_spot @ ChartSpot::VsOpen { spot, cards }) = q.spot else {
+                panic!("facing-raise question expected");
+            };
+            pairs.insert(spot);
+            assert_ne!(cards[0], cards[1]);
+            assert!(spot.opener() < chart::Position::Sb || spot.hero() == vs_open::Hero::Bb);
+            let correct = vs_open::response(spot, chart_spot.class());
+            assert_eq!(q.choices, ["Re-raise (3-bet)", "Call", "Fold"]);
+            assert_eq!(Response::ALL[q.accepted[0]], correct);
+            let answer = grade(&q, q.accepted[0]);
+            assert!(answer.accepted);
+            assert_eq!(answer.grade, Some(Grade::Best));
+            for wrong in (0..3).filter(|i| *i != q.accepted[0]) {
+                let g = grade(&q, wrong).grade.unwrap();
+                assert!(g >= Grade::Inaccuracy, "{g:?}");
+            }
+            assert!(q.prompt.contains("raises first in"));
+            assert!(q.explanation.contains(&format!(": {}. ", correct.name())));
+            assert!(!q.explanation.contains('\u{2014}'));
+            let lines = reveal_lines(&q);
+            assert!(lines[0].contains("OpenFelt baseline, not solver output"));
+            assert!(lines[0].starts_with(&spot.title()));
+            assert_eq!(lines.iter().filter(|l| l.contains('[')).count(), 2);
+            assert!(lines.last().unwrap().starts_with("R Re-raise"));
+        }
+        assert_eq!(pairs.len(), 15, "every hero and opener pair appears");
+    }
+    #[test]
+    fn facing_raise_walkthrough_records_skill_checks_and_fits_the_terminal() {
+        let set = generate(DrillTopic::FacingRaise, 21, 10);
+        let input: String = set
+            .iter()
+            .map(|q| format!("{}\n", q.accepted[0] + 1))
+            .collect();
+        let mut p = Progress::default();
+        let mut skills = SkillMap::default();
+        let mut output = Vec::new();
+        run(
+            DrillTopic::FacingRaise,
+            21,
+            &mut std::io::Cursor::new(input.into_bytes()),
+            &mut output,
+            &mut p,
+            Some(&mut skills),
+            500,
+        )
+        .unwrap();
+        let state = skills.state(Subskill::StartingHands).unwrap();
+        assert_eq!(state.last_shown_day, Some(500));
+        let ids = state
+            .correct_since_change
+            .iter()
+            .map(|c| c.id.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        let expected = set
+            .iter()
+            .map(|q| chart_check_id(q.spot.unwrap(), 21))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ids, expected);
+        assert!(ids.iter().all(|id| id.starts_with("vsopen:")));
+        let dp = p.drills.get("facingraise").unwrap();
+        assert_eq!((dp.attempts, dp.correct, dp.completed_sets), (10, 10, 1));
+        let text = String::from_utf8(output).unwrap();
+        assert!(text
+            .starts_with("OpenFelt drill: facing a raise\nOpenFelt baseline, not solver output."));
+        assert!(text.contains("Keys 1 to 3"));
+        assert!(
+            text.contains("✓✓ Best move   Chart · OpenFelt baseline"),
+            "{text}"
+        );
+        assert!(text.contains("Set complete: 10/10 accepted."));
+        assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
+        let first = text.split("\n2. ").next().unwrap();
+        assert!(first.lines().count() <= 30, "{first}");
+    }
+    #[test]
+    fn facing_a_raise_routes_to_the_facing_raise_drill() {
+        assert_eq!(
+            topic_for_concept("Preflop facing a raise"),
+            Some(DrillTopic::FacingRaise)
+        );
+        assert_eq!(
+            drill_for("Preflop facing a raise"),
+            Some(("facing-raise", "facing a raise"))
+        );
+        assert_eq!(DrillTopic::FacingRaise.progress_key(), "facingraise");
+        assert_eq!(topic_name("facingraise"), "facing a raise");
+        assert!(DrillTopic::FacingRaise.is_generated());
+        assert_eq!(DrillTopic::FacingRaise.set_size(), 10);
+        use clap::ValueEnum;
+        assert_eq!(
+            DrillTopic::FacingRaise
+                .to_possible_value()
+                .unwrap()
+                .get_name(),
+            "facing-raise"
+        );
+    }
+    #[test]
     fn chart_prompts_use_t_for_ten_like_the_grid() {
         let ten = Card::new(crate::game::deck::Rank::Ten, Suit::Spades);
         assert!(card_text(ten).starts_with('T'));
         let mut saw_ten = false;
-        for topic in [DrillTopic::HandChart, DrillTopic::HandChartWarmup] {
+        for topic in [
+            DrillTopic::HandChart,
+            DrillTopic::HandChartWarmup,
+            DrillTopic::FacingRaise,
+        ] {
             for q in generate(topic, 3, 400) {
                 assert!(!q.prompt.contains("10"), "{}", q.prompt);
                 assert!(!q.explanation.contains("10"), "{}", q.explanation);
@@ -837,8 +1030,8 @@ mod tests {
         p.note_review("Preflop facing a raise", "reconsider");
         let text = recommendation(&p).unwrap();
         assert!(text.contains("3 reconsider assessments"));
-        assert!(text.contains("starting hands"));
-        assert!(text.contains("openfelt --drill starting-hands"));
+        assert!(text.contains("Practice facing a raise"));
+        assert!(text.contains("openfelt --drill facing-raise"));
         assert!(!text.contains("solver grade is"));
         let mut bookmarks = BTreeMap::new();
         bookmarks.insert("Postflop calling price".into(), 1);
