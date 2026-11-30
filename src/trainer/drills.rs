@@ -1,8 +1,22 @@
 //! Small reviewed offline drills. Answers are intentionally categorical and explain ambiguity.
-use super::storage::{DrillProgress, Progress};
-use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+//!
+//! Four topics use fixed reviewed questions. The two hand-chart topics generate
+//! their questions from a seeded RNG and the baseline chart in [`super::chart`]:
+//! each question picks a seat uniformly (UTG, HJ, CO, BTN, SB), then one of the
+//! 169 hand classes uniformly (not one of the 1326 combinations), then concrete
+//! suits. Uniform classes show every cell of the chart equally often, so pairs
+//! and suited hands appear more often than they are dealt at a table. The
+//! warm-up draws only from its 13 pairs and 78 suited classes.
+use super::{
+    chart::{self, Category, HandClass, HandKind, Position, WarmupCategory},
+    grade::{Grade, GradedDecision},
+    storage::{DrillProgress, Progress},
+};
+use crate::game::deck::{Card, Suit};
+use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     io::{BufRead, Write},
 };
@@ -16,6 +30,10 @@ pub enum DrillTopic {
     Position,
     CallingPrices,
     ValueBetting,
+    /// Position-aware opening chart (OpenFelt baseline, not solver output).
+    HandChart,
+    /// The simplified warm-up chart: pairs and suited hands, no position.
+    HandChartWarmup,
 }
 impl DrillTopic {
     pub fn title(self) -> &'static str {
@@ -24,31 +42,219 @@ impl DrillTopic {
             Self::Position => "position",
             Self::CallingPrices => "calling prices",
             Self::ValueBetting => "value betting",
+            Self::HandChart => "hand chart",
+            Self::HandChartWarmup => "hand chart warm-up",
         }
+    }
+
+    /// True for topics whose questions are generated from the chart.
+    pub fn is_generated(self) -> bool {
+        matches!(self, Self::HandChart | Self::HandChartWarmup)
+    }
+
+    /// Questions per `--drill` set.
+    pub fn set_size(self) -> usize {
+        if self.is_generated() {
+            10
+        } else {
+            3
+        }
+    }
+}
+
+/// The hand and seat behind a generated chart question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartSpot {
+    Seat {
+        position: Position,
+        cards: [Card; 2],
+    },
+    Warmup {
+        cards: [Card; 2],
+    },
+}
+
+impl ChartSpot {
+    pub fn class(self) -> HandClass {
+        let (Self::Seat { cards, .. } | Self::Warmup { cards }) = self;
+        HandClass::from_cards(cards[0], cards[1])
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct Question {
-    pub prompt: &'static str,
+    pub prompt: Cow<'static, str>,
     pub choices: &'static [&'static str],
     pub accepted: &'static [usize],
-    pub explanation: &'static str,
+    pub explanation: Cow<'static, str>,
+    /// Set for generated hand-chart questions.
+    pub spot: Option<ChartSpot>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
     pub accepted: bool,
-    pub explanation: &'static str,
+    pub explanation: Cow<'static, str>,
+    /// Chart grade for position-aware chart questions; `None` elsewhere.
+    pub grade: Option<Grade>,
 }
 pub fn grade(q: &Question, choice: usize) -> Answer {
+    let grade = match q.spot {
+        Some(spot @ ChartSpot::Seat { position, .. }) => Category::ALL
+            .get(choice)
+            .map(|chosen| chart::grade(position, spot.class(), *chosen)),
+        _ => None,
+    };
     Answer {
         accepted: q.accepted.contains(&choice),
-        explanation: q.explanation,
+        explanation: q.explanation.clone(),
+        grade,
     }
+}
+
+/// The chart shown after answering a generated question, with the hand
+/// bracketed. Empty for fixed questions.
+pub fn reveal_lines(q: &Question) -> Vec<String> {
+    match q.spot {
+        Some(spot @ ChartSpot::Seat { position, .. }) => {
+            let mut lines = vec![format!("{} chart: {}", position.name(), chart::CHART_LABEL)];
+            lines.extend(chart::grid_lines(position, Some(spot.class())));
+            lines
+        }
+        Some(spot @ ChartSpot::Warmup { .. }) => {
+            let mut lines = vec![chart::WARMUP_LABEL.to_string()];
+            lines.extend(chart::warmup_grid_lines(Some(spot.class())));
+            lines
+        }
+        None => Vec::new(),
+    }
+}
+
+const SEAT_CHOICES: &[&str] = &[
+    "Raise, and keep playing if re-raised",
+    "Raise if no one has raised yet",
+    "Fold",
+];
+const WARMUP_CHOICES: &[&str] = &[
+    "Playable",
+    "Playable to an extent",
+    "Playable until the first raise",
+    "Unplayable (check/fold only)",
+];
+static ACCEPT_ONE: [[usize; 1]; 4] = [[0], [1], [2], [3]];
+
+/// Greedy word wrap so drill replies fit an 80-column terminal.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+fn hand_text(cards: [Card; 2]) -> String {
+    format!("{}{}", cards[0], cards[1])
+}
+
+fn seat_question(position: Position, cards: [Card; 2]) -> Question {
+    let class = HandClass::from_cards(cards[0], cards[1]);
+    let correct = chart::category(position, class);
+    let index = Category::ALL
+        .iter()
+        .position(|c| *c == correct)
+        .unwrap_or(2);
+    let seat = position.at();
+    Question {
+        prompt: format!(
+            "Position: {}, nobody has entered the pot\n   {} {}",
+            position.name(),
+            cards[0],
+            cards[1]
+        )
+        .into(),
+        choices: SEAT_CHOICES,
+        accepted: &ACCEPT_ONE[index],
+        explanation: format!(
+            "{} {seat}: {}. {}",
+            hand_text(cards),
+            correct.name(),
+            chart::reason(position, class)
+        )
+        .into(),
+        spot: Some(ChartSpot::Seat { position, cards }),
+    }
+}
+
+fn warmup_question(cards: [Card; 2]) -> Question {
+    let class = HandClass::from_cards(cards[0], cards[1]);
+    let correct = chart::warmup_category(class).unwrap_or(WarmupCategory::Unplayable);
+    let index = WarmupCategory::ALL
+        .iter()
+        .position(|c| *c == correct)
+        .unwrap_or(3);
+    Question {
+        prompt: format!("Warm-up chart, any seat\n   {} {}", cards[0], cards[1]).into(),
+        choices: WARMUP_CHOICES,
+        accepted: &ACCEPT_ONE[index],
+        explanation: format!(
+            "{} in the warm-up chart: {}. {}",
+            hand_text(cards),
+            correct.description(),
+            chart::warmup_reason(correct)
+        )
+        .into(),
+        spot: Some(ChartSpot::Warmup { cards }),
+    }
+}
+
+/// Concrete cards for a class with random suits.
+fn deal(class: HandClass, rng: &mut StdRng) -> [Card; 2] {
+    let mut suits = [Suit::Spades, Suit::Hearts, Suit::Diamonds, Suit::Clubs];
+    suits.shuffle(rng);
+    let second = if class.kind == HandKind::Suited {
+        suits[0]
+    } else {
+        suits[1]
+    };
+    [Card::new(class.hi, suits[0]), Card::new(class.lo, second)]
+}
+
+/// Seeded chart questions; the same seed always yields the same set.
+pub fn generate(topic: DrillTopic, seed: u64, count: usize) -> Vec<Question> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let classes = HandClass::all();
+    let warmup: Vec<HandClass> = classes
+        .iter()
+        .copied()
+        .filter(|c| c.kind != HandKind::Offsuit)
+        .collect();
+    (0..count)
+        .map(|_| match topic {
+            DrillTopic::HandChartWarmup => {
+                let class = warmup[rng.gen_range(0..warmup.len())];
+                warmup_question(deal(class, &mut rng))
+            }
+            _ => {
+                let position = Position::ALL[rng.gen_range(0..Position::ALL.len())];
+                let class = classes[rng.gen_range(0..classes.len())];
+                seat_question(position, deal(class, &mut rng))
+            }
+        })
+        .collect()
 }
 
 pub fn questions(topic: DrillTopic) -> Vec<Question> {
     match topic {
+ DrillTopic::HandChart | DrillTopic::HandChartWarmup => generate(topic, 0, 20),
  DrillTopic::StartingHands=>vec![
   q("Six-handed, first to enter from early position with 7♣ 2♦. Baseline?", &["Fold","Call","Raise"], &[0], "This reviewed starting band folds weak, disconnected offsuit hands early."),
   q("Six-handed, unopened button with A♠ 8♠. Baseline?", &["Fold","Raise","Only call"], &[1], "A suited ace clears the trainer's late-position opening threshold."),
@@ -78,14 +284,18 @@ fn q(
     explanation: &'static str,
 ) -> Question {
     Question {
-        prompt,
+        prompt: prompt.into(),
         choices,
         accepted,
-        explanation,
+        explanation: explanation.into(),
+        spot: None,
     }
 }
 
 pub fn selected(topic: DrillTopic, seed: u64, count: usize) -> Vec<Question> {
+    if topic.is_generated() {
+        return generate(topic, seed, count);
+    }
     let mut all = questions(topic);
     all.shuffle(&mut StdRng::seed_from_u64(seed));
     all.truncate(count.min(all.len()));
@@ -185,13 +395,24 @@ pub fn run<R: BufRead, W: Write>(
     out: &mut W,
     progress: &mut Progress,
 ) -> Result<(), String> {
-    writeln!(
-        out,
-        "OpenFelt drill: {} (local reviewed heuristics; no solver claims)",
-        topic.title()
-    )
+    let basis = match topic {
+        DrillTopic::HandChart => format!(
+            "{}.\nAssumes {}. Keys 1 to 3, then Enter.",
+            chart::CHART_LABEL,
+            chart::CHART_ASSUMPTIONS
+        ),
+        DrillTopic::HandChartWarmup => {
+            format!("{}.\nKeys 1 to 4, then Enter.", chart::WARMUP_LABEL)
+        }
+        _ => "local reviewed heuristics; no solver claims".to_string(),
+    };
+    if topic.is_generated() {
+        writeln!(out, "OpenFelt drill: {}\n{basis}", topic.title())
+    } else {
+        writeln!(out, "OpenFelt drill: {} ({basis})", topic.title())
+    }
     .map_err(|_| "Cannot write drill")?;
-    let set = selected(topic, seed, 3);
+    let set = selected(topic, seed, topic.set_size());
     let mut results = Vec::new();
     for (i, q) in set.iter().enumerate() {
         writeln!(out, "\n{}. {}", i + 1, q.prompt).map_err(|_| "Cannot write drill")?;
@@ -214,9 +435,25 @@ pub fn run<R: BufRead, W: Write>(
             .and_then(|n| n.checked_sub(1));
         let answer = choice.map(|c| grade(q, c)).unwrap_or(Answer {
             accepted: false,
-            explanation: q.explanation,
+            explanation: q.explanation.clone(),
+            grade: None,
         });
         results.push(answer.accepted);
+        if q.spot.is_some() {
+            if let Some(g) = answer.grade {
+                writeln!(out, "{}", GradedDecision::from_chart(g).headline(0))
+                    .map_err(|_| "Cannot write drill")?;
+            }
+            let verdict = format!(
+                "{}: {}",
+                if answer.accepted { "Correct" } else { "Review" },
+                answer.explanation
+            );
+            for line in wrap(&verdict, 78).into_iter().chain(reveal_lines(q)) {
+                writeln!(out, "{line}").map_err(|_| "Cannot write drill")?;
+            }
+            continue;
+        }
         writeln!(
             out,
             "{} — {}",
@@ -230,9 +467,14 @@ pub fn run<R: BufRead, W: Write>(
         .map_err(|_| "Cannot write drill")?;
     }
     record(progress, topic, &results);
+    let note = if topic.is_generated() {
+        "Each hand has one chart answer."
+    } else {
+        "Multiple defensible answers are accepted where listed."
+    };
     writeln!(
         out,
-        "\nSet complete: {}/{} accepted. Multiple defensible answers are accepted where listed.",
+        "\nSet complete: {}/{} accepted. {note}",
         results.iter().filter(|v| **v).count(),
         results.len()
     )
@@ -267,11 +509,11 @@ mod tests {
         assert_ne!(
             selected(DrillTopic::Position, 1, 3)
                 .iter()
-                .map(|q| q.prompt)
+                .map(|q| q.prompt.clone())
                 .collect::<Vec<_>>(),
             selected(DrillTopic::Position, 2, 3)
                 .iter()
-                .map(|q| q.prompt)
+                .map(|q| q.prompt.clone())
                 .collect::<Vec<_>>()
         );
     }
@@ -309,6 +551,103 @@ mod tests {
         )
         .is_err());
         assert!(p.drills.is_empty());
+    }
+    #[test]
+    fn existing_topics_keep_fixed_questions_and_three_question_sets() {
+        for topic in [
+            DrillTopic::StartingHands,
+            DrillTopic::Position,
+            DrillTopic::CallingPrices,
+            DrillTopic::ValueBetting,
+        ] {
+            assert!(!topic.is_generated());
+            assert_eq!(topic.set_size(), 3);
+            for q in questions(topic) {
+                assert!(q.spot.is_none());
+                assert!(reveal_lines(&q).is_empty());
+                assert_eq!(grade(&q, 0).grade, None);
+            }
+        }
+    }
+    #[test]
+    fn hand_chart_questions_are_seeded_and_agree_with_the_chart() {
+        let a = generate(DrillTopic::HandChart, 42, 10);
+        let b = generate(DrillTopic::HandChart, 42, 10);
+        let c = generate(DrillTopic::HandChart, 43, 10);
+        let spots = |qs: &[Question]| qs.iter().map(|q| q.spot).collect::<Vec<_>>();
+        assert_eq!(spots(&a), spots(&b));
+        assert_ne!(spots(&a), spots(&c));
+        assert_eq!(selected(DrillTopic::HandChart, 42, 10).len(), 10);
+        for q in generate(DrillTopic::HandChart, 9, 300) {
+            let Some(spot @ ChartSpot::Seat { position, cards }) = q.spot else {
+                panic!("seat question expected");
+            };
+            assert_ne!(cards[0], cards[1]);
+            let correct = chart::category(position, spot.class());
+            assert_eq!(q.choices.len(), 3);
+            assert_eq!(q.accepted.len(), 1);
+            assert_eq!(Category::ALL[q.accepted[0]], correct);
+            let answer = grade(&q, q.accepted[0]);
+            assert!(answer.accepted);
+            assert_eq!(answer.grade, Some(Grade::Best));
+            assert!(q.explanation.contains(&format!(": {}. ", correct.name())));
+            assert!(!q.explanation.contains('\u{2014}'));
+            let lines = reveal_lines(&q);
+            assert!(lines[0].contains("OpenFelt baseline, not solver output"));
+            assert_eq!(lines.iter().filter(|l| l.contains('[')).count(), 2);
+        }
+    }
+    #[test]
+    fn warmup_questions_deal_only_pairs_and_suited_hands() {
+        let qs = generate(DrillTopic::HandChartWarmup, 5, 400);
+        let mut seen = std::collections::HashSet::new();
+        for q in &qs {
+            let Some(spot @ ChartSpot::Warmup { cards }) = q.spot else {
+                panic!("warm-up question expected");
+            };
+            assert!(cards[0].rank == cards[1].rank || cards[0].suit == cards[1].suit);
+            let category = chart::warmup_category(spot.class()).unwrap();
+            assert_eq!(q.choices.len(), 4);
+            assert_eq!(WarmupCategory::ALL[q.accepted[0]], category);
+            assert_eq!(grade(q, q.accepted[0]).grade, None);
+            assert!(reveal_lines(q)[0].starts_with("Simplified warm-up chart"));
+            seen.insert(spot.class());
+        }
+        assert!(seen.len() > 80, "classes drawn uniformly: {}", seen.len());
+    }
+    #[test]
+    fn hand_chart_walkthrough_records_ten_answers_and_fits_the_terminal() {
+        let mut p = Progress::default();
+        let mut output = Vec::new();
+        let input = "2\n".repeat(10);
+        run(
+            DrillTopic::HandChart,
+            11,
+            &mut std::io::Cursor::new(input.into_bytes()),
+            &mut output,
+            &mut p,
+        )
+        .unwrap();
+        let dp = p.drills.get("handchart").unwrap();
+        assert_eq!(dp.attempts, 10);
+        assert_eq!(dp.completed_sets, 1);
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("OpenFelt baseline, not solver output"));
+        assert!(text.contains("Chart · OpenFelt baseline"));
+        assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
+        // One question with its reply stays within a 30-line screen.
+        let first = text.split("\n2. ").next().unwrap();
+        assert!(first.lines().count() <= 30, "{first}");
+        let mut warm = Progress::default();
+        run(
+            DrillTopic::HandChartWarmup,
+            11,
+            &mut std::io::Cursor::new("4\n".repeat(10).into_bytes()),
+            &mut Vec::new(),
+            &mut warm,
+        )
+        .unwrap();
+        assert_eq!(warm.drills["handchartwarmup"].attempts, 10);
     }
     #[test]
     fn repeated_reconsiderations_and_bookmarks_recommend_with_evidence() {

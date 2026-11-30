@@ -1,4 +1,5 @@
 //! OpenFelt's local controller. Engine, policy and coaching have separate contracts.
+pub mod chart;
 pub mod coaching;
 pub mod drills;
 pub mod evaluation;
