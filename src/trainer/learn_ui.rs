@@ -45,32 +45,32 @@ pub const PLACEMENT: [PlacementQuestion; PLACEMENT_QUESTIONS] = [
         subskill: Subskill::RulesAndRankings,
         tier: PlacementTier::Easy,
         prompt: "Which hand wins at showdown?",
-        choices: &["A flush", "A straight", "Three of a kind"],
-        answer: 0,
+        choices: &["A straight", "A flush", "Three of a kind"],
+        answer: 1,
         explanation: "A flush beats a straight, and a straight beats three of a kind.",
     },
     PlacementQuestion {
         subskill: Subskill::StartingHands,
         tier: PlacementTier::Easy,
         prompt: "Before the flop, which starting hand is strongest?",
-        choices: &["A pair of aces", "Ace and king of the same suit", "Seven and two of different suits"],
-        answer: 0,
+        choices: &["Ace and king of the same suit", "Seven and two of different suits", "A pair of aces"],
+        answer: 2,
         explanation: "A pair of aces is the strongest starting hand; seven and two offsuit is among the weakest.",
     },
     PlacementQuestion {
         subskill: Subskill::Position,
         tier: PlacementTier::Easy,
         prompt: "After the flop, which seat acts last when everyone is still in?",
-        choices: &["The button", "The small blind", "The big blind"],
-        answer: 0,
+        choices: &["The small blind", "The button", "The big blind"],
+        answer: 1,
         explanation: "The button acts last on every street after the flop, so it sees the others act first.",
     },
     PlacementQuestion {
         subskill: Subskill::PotOddsAndEquity,
         tier: PlacementTier::Hard,
         prompt: "The pot is 30 and your opponent bets 10. What share of the time must your call win to break even?",
-        choices: &["20%", "25%", "33%"],
-        answer: 0,
+        choices: &["33%", "25%", "20%"],
+        answer: 2,
         explanation: "You pay 10 to win a final pot of 50 (30 + 10 + your 10), so you need 10 / 50 = 20%.",
     },
     PlacementQuestion {
@@ -504,8 +504,9 @@ impl LearnUi {
             None => format!("You chose {}.", reveal.chosen),
         });
         let reasons = &item.graded.reasons;
-        if let Some(first) = reasons.first() {
-            lines.push(first.clone());
+        let key = key_reason(reasons);
+        if let Some(key) = key {
+            lines.push(key.clone());
         }
         lines.push(match result.schedule {
             Schedule::Graduated => "Mastered: this spot leaves the queue.".into(),
@@ -523,7 +524,16 @@ impl LearnUi {
         });
         if self.details {
             lines.push(String::new());
-            for reason in reasons.iter().skip(1) {
+            // The stored reasons after the first are about the table decision
+            // ("Better: ..."), so this line comes first to frame them. The
+            // first stored reason describes the table action and is replaced
+            // by this line.
+            lines.push(format!(
+                "At the table you played {}: {}",
+                super::grade::action_label(&item.taken),
+                compact(&item.graded.headline(bb))
+            ));
+            for reason in reasons.iter().skip(1).filter(|r| Some(*r) != key) {
                 lines.push(reason.clone());
             }
             if !item.graded.per_action_ev.is_empty() && bb > 0 {
@@ -536,11 +546,6 @@ impl LearnUi {
                     .join(" · ");
                 lines.push(format!("EV by action: {evs}"));
             }
-            lines.push(format!(
-                "At the table you played {}: {}.",
-                super::grade::action_label(&item.taken),
-                item.graded.grade.label()
-            ));
             lines.push(
                 "You are re-asked the identical spot, so you may remember the answer.".into(),
             );
@@ -550,6 +555,19 @@ impl LearnUi {
         lines.push(format!("[?] {why}  [Enter] next  [Esc] back"));
         lines
     }
+}
+
+/// The reason shown under a Learn answer. Stored reasons start with what was
+/// done at the table and its cost, then the better action; both describe the
+/// table decision rather than the answer just given, so the first reason
+/// after them is shown.
+fn key_reason(reasons: &[String]) -> Option<&String> {
+    reasons.iter().skip(1).find(|r| !r.starts_with("Better:"))
+}
+
+/// Collapses runs of spaces, for headlines laid out in columns.
+fn compact(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn cards(cards: &[Card]) -> String {
@@ -575,6 +593,10 @@ fn seat_label(seat: SeatId, actor: SeatId) -> String {
 fn position_name(o: &Observation) -> &'static str {
     if o.actor == o.big_blind {
         return "Big blind";
+    }
+    // Heads-up, the button also posts the small blind, as the table shows.
+    if o.actor == o.button && o.actor == o.small_blind {
+        return "Button (small blind)";
     }
     coaching::chart_position(o).map_or("Big blind", |p| p.name())
 }
@@ -669,6 +691,8 @@ pub fn spot_lines(o: &Observation) -> Vec<String> {
             })
             .collect::<Vec<_>>();
         lines.push(format!("  {}", all.join(", ")));
+    } else if o.phase == crate::game::multiway::MultiwayPhase::Preflop {
+        lines.push("  only the blinds so far".into());
     } else {
         lines.push("  none yet".into());
     }
@@ -717,7 +741,11 @@ mod tests {
             },
         ];
         graded.better_action = Some("Check".into());
+        // The grader's order: the table action and cost, the better action,
+        // then the driving reasons.
         graded.reasons = vec![
+            "Bet 20. Cost 6.0 bb.".into(),
+            "Better: Check, worth 6.0 bb more (Solver).".into(),
             "Betting here gets called only by better hands.".into(),
             "Checking keeps their bluffs in.".into(),
         ];
@@ -759,7 +787,11 @@ mod tests {
         ];
         let mut graded = GradedDecision::from_chart(Grade::Wrong);
         graded.better_action = Some("Fold".into());
-        graded.reasons = vec!["This hand rarely makes a strong pair, so fold.".into()];
+        graded.reasons = vec![
+            "Called.".into(),
+            "Better: Fold, the chart's choice from the big blind.".into(),
+            "This hand rarely makes a strong pair, so fold.".into(),
+        ];
         match queue.insert(o, Action::Call(2), graded, None, DAY - 1) {
             InsertOutcome::Added(id) => id,
             other => panic!("{other:?}"),
@@ -848,11 +880,25 @@ mod tests {
         assert!(reveal.contains("You chose Bet 20. Best: Check."));
         assert!(reveal.contains("Betting here gets called only by better hands."));
         assert!(!reveal.contains("Checking keeps their bluffs in."));
+        // The table action and its cost are about the table decision, not
+        // this answer, so they stay out of the one-line reply.
+        assert!(!reveal.contains("Cost 6.0 bb"), "{reveal}");
+        assert!(!reveal.contains("Better:"), "{reveal}");
         assert!(reveal.contains("Comes back in 1 day (box 1 of 5)."));
         assert_fits(&ui);
         ui.key(KeyCode::Char('?'), &store);
         let details = text(&ui);
         assert!(details.contains("Checking keeps their bluffs in."));
+        assert!(details.contains("Better: Check, worth 6.0 bb more (Solver)."));
+        assert_eq!(
+            details.matches("Betting here gets called").count(),
+            1,
+            "{details}"
+        );
+        assert!(
+            details.contains("At the table you played Bet 20: ▲ Blunder -6.0 bb Solver"),
+            "{details}"
+        );
         assert!(details.contains("EV by action: Check +5.0 bb"));
         assert!(details.contains("identical spot"));
         assert_fits(&ui);
@@ -908,8 +954,10 @@ mod tests {
         assert!(spot.contains("Board: none yet"));
         assert!(spot.contains("Your cards: 10♠"));
         assert!(spot.contains("Preflop"));
+        assert!(spot.contains("  only the blinds so far"), "{spot}");
         ui.key(KeyCode::Char('1'), &store);
         let reveal = text(&ui);
+        assert!(!reveal.contains("Called."), "{reveal}");
         assert!(
             reveal.contains("✓✓ Best move   Chart · OpenFelt baseline"),
             "{reveal}"
@@ -932,6 +980,18 @@ mod tests {
         // Only the hero's two cards and the five board cards are displayed.
         let shown_cards = lines.matches('\u{FE0E}').count();
         assert_eq!(shown_cards, 7, "{lines}");
+    }
+
+    #[test]
+    fn heads_up_button_is_also_named_the_small_blind() {
+        let mut o = observation(1, 1);
+        o.actor = SeatId::new(1).unwrap();
+        let lines = spot_lines(&o);
+        assert!(
+            lines[0].contains("you are Button (small blind)"),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l == "  none yet"), "{lines:?}");
     }
 
     #[test]
@@ -987,7 +1047,7 @@ mod tests {
         assert_fits(&ui);
         ui.key(KeyCode::Enter, &store);
         // Correct on the three easy ones, wrong on both hard ones.
-        for (i, key) in ['1', '1', '1', '2', '3'].into_iter().enumerate() {
+        for (i, key) in ['2', '3', '2', '1', '3'].into_iter().enumerate() {
             let shown = text(&ui);
             assert!(
                 shown.contains(&format!("Question {} of 5", i + 1)),
@@ -1048,6 +1108,10 @@ mod tests {
     fn placement_content_is_well_formed() {
         assert_eq!(PLACEMENT[0].tier, PlacementTier::Easy);
         assert_eq!(PLACEMENT[4].tier, PlacementTier::Hard);
+        // The right answer is not always the same key, so pressing 1 five
+        // times does not place a beginner at the top.
+        let keys = PLACEMENT.iter().map(|q| q.answer).collect::<Vec<_>>();
+        assert!(keys.iter().any(|a| *a != keys[0]), "{keys:?}");
         for q in &PLACEMENT {
             assert!(q.answer < q.choices.len());
             assert!(q.choices.len() <= 9);

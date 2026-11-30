@@ -12,7 +12,7 @@ use crossterm::event::KeyCode;
 use ratatui::{
     layout::Margin,
     style::{Color, Style},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Paragraph, Wrap},
 };
 
 /// Graded table decisions needed before a rate is shown.
@@ -172,12 +172,14 @@ impl ProgressUi {
             vertical: 1,
         });
         let body = format!(
-            "{}\nLevels rise only after correct answers on separate days.\nEsc returns",
+            "{}\nLevels rise only after correct answers on separate days.\n[Esc] back",
             self.text
         );
         frame.render_widget(
             Paragraph::new(body)
                 .style(base)
+                // Long summary lines (the suggested focus) wrap, never clip.
+                .wrap(Wrap { trim: false })
                 .block(Block::default().borders(Borders::ALL).title(" PROGRESS ")),
             inner,
         );
@@ -222,7 +224,15 @@ mod tests {
         let screen = rendered(&ui, 80, 30).join("\n");
         assert!(screen.contains("Poker fundamentals"));
         assert!(screen.contains("Reading the board and ranges"));
-        assert!(screen.contains("Esc returns"));
+        assert!(screen.contains("[Esc] back"));
+        // The focus line is longer than the box; it wraps instead of clipping.
+        let flat = screen
+            .split_whitespace()
+            .map(|word| word.trim_matches('│'))
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(flat.contains("Nothing is locked."), "{screen}");
         assert!(!text.contains('\u{2014}'));
         assert!(ui.key(KeyCode::Esc));
         assert!(!ui.key(KeyCode::Char('x')));
@@ -270,7 +280,7 @@ mod tests {
         assert!(text.contains("Suggested focus: Starting hands"));
         let lines = rendered(&ui, 80, 30);
         assert!(lines.iter().any(|l| l.contains("overall:")));
-        assert!(lines.iter().any(|l| l.contains("Esc returns")));
+        assert!(lines.iter().any(|l| l.contains("[Esc] back")));
     }
 
     #[test]

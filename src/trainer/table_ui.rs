@@ -318,15 +318,26 @@ fn render_coaching(frame: &mut Frame<'_>, state: &TableRenderState<'_>, area: Re
         Constraint::Length(u16::from(show_consider)),
     ])
     .split(inner);
+    // With the grade panel above, the grade is the one verdict on screen: a
+    // second heuristic verdict in other words could contradict it (a Wrong
+    // move next to UNCERTAIN), so the teaching is labeled as coaching only.
+    let verdict = if grade_lines.is_empty() {
+        Span::styled(
+            format!(" {badge} "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(color)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            " COACH",
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        )
+    };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(
-                format!(" {badge} "),
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(color)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            verdict,
             Span::styled(
                 format!(
                     "  {}",
@@ -794,7 +805,7 @@ fn render_hand_result(frame: &mut Frame<'_>, state: &TableRenderState<'_>, avail
             .add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(Span::styled(
-        "Enter · next hand   V · replay",
+        "Enter · next hand   V · replay   L · learn",
         Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
     )));
     frame.render_widget(Clear, area);
@@ -1569,6 +1580,14 @@ mod tests {
     }
 
     fn rendered(projection: &TableProjection, tone: Option<ReviewTone>) -> String {
+        rendered_with_grade(projection, tone, &[])
+    }
+
+    fn rendered_with_grade(
+        projection: &TableProjection,
+        tone: Option<ReviewTone>,
+        grade_lines: &[String],
+    ) -> String {
         let state = TableRenderState {
             projection,
             hero: seat(0),
@@ -1587,7 +1606,7 @@ mod tests {
             review_tone: tone,
             guidance_source: Some("heuristic guidance"),
             active_coaching: "local coaching",
-            grade_lines: &[],
+            grade_lines,
         };
         let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
         terminal.draw(|frame| render(frame, &state)).unwrap();
@@ -1598,6 +1617,30 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>()
+    }
+
+    #[test]
+    fn grade_panel_is_the_only_verdict_when_shown() {
+        let projection = projection(vec![award(40, &[0], &[(0, 40)])], None);
+        let grade = vec![
+            "! Wrong move   Chart · OpenFelt baseline".to_string(),
+            "Estimate: you win 55% against their likely hands. The call needs 25%.".to_string(),
+        ];
+        for tone in [
+            ReviewTone::Good,
+            ReviewTone::Reconsider,
+            ReviewTone::Uncertain,
+        ] {
+            let text = rendered_with_grade(&projection, Some(tone), &grade);
+            assert!(text.contains("! Wrong move"), "{text}");
+            assert!(text.contains("COACH  heuristic guidance"), "{text}");
+            for heuristic in ["GOOD DECISION", "QUESTIONABLE DECISION", "UNCERTAIN"] {
+                assert!(!text.contains(heuristic), "{heuristic} beside a grade");
+            }
+        }
+        // Without a grade panel the heuristic badge stays.
+        let text = rendered(&projection, Some(ReviewTone::Uncertain));
+        assert!(text.contains("? UNCERTAIN"));
     }
 
     #[test]
@@ -1612,7 +1655,7 @@ mod tests {
         assert!(text.contains("You receive 40 chips"));
         assert!(text.contains(&format!("Winning hand · {winning_hand}")));
         assert!(text.contains("Your hand: +20 chips"));
-        assert!(text.contains("Enter · next hand"));
+        assert!(text.contains("Enter · next hand   V · replay   L · learn"));
     }
 
     #[test]

@@ -169,9 +169,10 @@ cargo test --locked --all-targets --all-features
 cargo build --locked --release --bin openfelt --bin sneakyblinders --bin poker-server
 ```
 
-On macOS/Linux, also run `python3 scripts/test_openfelt_pty.py target/release/openfelt`
-and `python3 scripts/test_solver_pty.py target/release/openfelt` for real terminal
-input, resize, restart and solver-practice checks.
+On macOS/Linux, also run `python3 scripts/test_openfelt_pty.py target/release/openfelt`,
+`python3 scripts/test_solver_pty.py target/release/openfelt` and
+`python3 scripts/test_learning_pty.py target/release/openfelt` for real terminal
+input, resize, restart, solver-practice and learning-loop (grades, Learn, Progress) checks.
 
 No model key is needed for tests. Provider tests run artificial localhost servers; some environments need localhost permission. New trainer code lives under `src/trainer/`; the engine and original binary targets remain available. Package registry publication is disabled until OpenFelt distribution metadata is deliberately prepared. Do not reuse inherited release tags/workflows without reviewing their upstream-specific distribution settings.
 

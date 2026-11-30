@@ -814,10 +814,7 @@ pub fn run(
                             raise_presets(&observation)[c as usize - '1' as usize].to_string();
                     }
                 }
-                KeyCode::Char(c) if c.is_ascii_digit() && amount.len() < 9 => {
-                    amount.push(c);
-                    *typing = true;
-                }
+                KeyCode::Char(c) if c.is_ascii_digit() => type_raise_digit(amount, typing, c),
                 KeyCode::Up => {
                     let candidate = amount.parse::<u32>().unwrap_or(0).saturating_add(1);
                     if let Ok(observation) = ui.session.observation(hero()) {
@@ -1524,7 +1521,7 @@ fn expanded_review_copy(ui: &Ui, decision: &super::facts::Decision) -> String {
                 body.push_str(&coaching_explanation(feedback));
                 if let Some(alternative) = &feedback.alternative_action {
                     body.push_str("\nCONSIDER  ");
-                    body.push_str(alternative);
+                    body.push_str(&alternative_copy(alternative));
                 }
                 if !feedback.assumptions.is_empty() {
                     body.push('\n');
@@ -1554,7 +1551,7 @@ fn expanded_review_copy(ui: &Ui, decision: &super::facts::Decision) -> String {
         body.push_str(&coaching_explanation(feedback));
         if let Some(alternative) = &feedback.alternative_action {
             body.push_str("\nCONSIDER  ");
-            body.push_str(alternative);
+            body.push_str(&alternative_copy(alternative));
         }
         if !feedback.assumptions.is_empty() {
             body.push('\n');
@@ -1806,9 +1803,8 @@ fn draw(frame: &mut ratatui::Frame, ui: &Ui) {
                     .observation(hero())
                     .map(|o| {
                         format!(
-                            "Call costs {} chips / {:.1} BB.\n{}",
-                            o.call_cost(),
-                            f64::from(o.call_cost()) / bb,
+                            "{}\n{}",
+                            price_copy(o.call_cost(), bb),
                             if ui.session.settings.practice_pace == PracticePace::Learn {
                                 "Learn pauses after your choice for feedback."
                             } else {
@@ -2077,20 +2073,78 @@ pub fn structured_coaching_copy(
         decision.observation.own().stack,
         accepted_action_copy(&decision.accepted_action),
         explanation,
-        alternative.unwrap_or("Review the price, position, and remaining stacks."),
+        alternative.map_or_else(
+            || "Review the price, position, and remaining stacks.".into(),
+            alternative_copy
+        ),
     )
 }
 
+/// Spells out internal band names. Whole words only, so ordinary words that
+/// start the same way ("Folding", "Strongly") are left alone.
 pub fn humanize_coaching(copy: &str) -> String {
-    normalize_paragraph(
-        &copy
-            .replace("LateOpen", "late-position range")
-            .replace("Late", "late-position")
-            .replace("Premium", "premium range")
-            .replace("Strong", "strong range")
-            .replace("Marginal", "marginal range")
-            .replace("Fold", "folding range"),
-    )
+    const BANDS: [(&str, &str); 6] = [
+        ("LateOpen", "late-position range"),
+        ("Late", "late-position"),
+        ("Premium", "premium range"),
+        ("Strong", "strong range"),
+        ("Marginal", "marginal range"),
+        ("Fold", "folding range"),
+    ];
+    let mut out = String::with_capacity(copy.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        let replaced = BANDS
+            .iter()
+            .find(|(band, _)| band == word)
+            .map_or(word.as_str(), |(_, text)| text);
+        out.push_str(replaced);
+        word.clear();
+    };
+    for character in copy.chars() {
+        if character.is_alphanumeric() {
+            word.push(character);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(character);
+        }
+    }
+    flush(&mut word, &mut out);
+    normalize_paragraph(&out)
+}
+
+/// A digit typed in the raise box. A digit that is not a preset key replaces
+/// the prefilled minimum instead of being appended to it, so typing 6 over a
+/// prefilled 4 means 6, not 46.
+fn type_raise_digit(amount: &mut String, typing: &mut bool, digit: char) {
+    if !*typing {
+        amount.clear();
+        *typing = true;
+    }
+    if amount.len() < 9 {
+        amount.push(digit);
+    }
+}
+
+/// What the current decision costs, for the side panel.
+fn price_copy(call_cost: u32, big_blind: f64) -> String {
+    match call_cost {
+        0 => "Nothing to call: C checks for free.".into(),
+        1 => format!("Call costs 1 chip / {:.1} BB.", 1.0 / big_blind),
+        n => format!("Call costs {n} chips / {:.1} BB.", f64::from(n) / big_blind),
+    }
+}
+
+/// The suggested alternative in words. Local coaching stores it as an action
+/// id (`fold`, `check_call`, `raise`); anything else is shown as given.
+fn alternative_copy(alternative: &str) -> String {
+    match alternative {
+        "fold" => "folding".into(),
+        "check_call" => "checking or calling".into(),
+        "raise" => "betting or raising".into(),
+        "all-in" | "all_in" => "going all-in".into(),
+        other => other.into(),
+    }
 }
 
 pub fn coaching_explanation(feedback: &Feedback) -> String {
@@ -2980,5 +3034,53 @@ mod tests {
             }
             assert_eq!(text.matches("Enter continue").count(), 1);
         }
+    }
+
+    #[test]
+    fn band_names_are_spelled_out_but_ordinary_words_are_kept() {
+        assert_eq!(
+            humanize_coaching("Folding saves chips with a hand the chart folds."),
+            "Folding saves chips with a hand the chart folds."
+        );
+        assert_eq!(
+            humanize_coaching("Band: LateOpen, Fold or Strong."),
+            "Band: late-position range, folding range or strong range."
+        );
+        assert_eq!(humanize_coaching("Strongly  Lately"), "Strongly Lately");
+    }
+
+    #[test]
+    fn suggested_alternatives_read_as_words() {
+        assert_eq!(alternative_copy("check_call"), "checking or calling");
+        assert_eq!(alternative_copy("fold"), "folding");
+        assert_eq!(alternative_copy("raise"), "betting or raising");
+        assert_eq!(alternative_copy("Bet 20"), "Bet 20");
+        let mut ui = ui(2);
+        while ui.session.view().to_act != Some(hero()) {
+            ui.session.step_bot().unwrap();
+        }
+        let decision = ui.session.submit(Action::Fold).unwrap().clone();
+        let copy = structured_coaching_copy(&decision, "why", Some("check_call"), false);
+        assert!(copy.ends_with("CONSIDER  checking or calling"), "{copy}");
+        assert!(!copy.contains("check_call"));
+    }
+
+    #[test]
+    fn typed_raise_digits_replace_the_prefilled_minimum() {
+        let (mut amount, mut typing) = ("4".to_string(), false);
+        type_raise_digit(&mut amount, &mut typing, '6');
+        assert_eq!((amount.as_str(), typing), ("6", true));
+        type_raise_digit(&mut amount, &mut typing, '0');
+        assert_eq!(amount, "60");
+        let (mut amount, mut typing) = ("123456789".to_string(), true);
+        type_raise_digit(&mut amount, &mut typing, '1');
+        assert_eq!(amount, "123456789", "at most nine digits");
+    }
+
+    #[test]
+    fn price_copy_says_when_there_is_nothing_to_call() {
+        assert_eq!(price_copy(0, 2.0), "Nothing to call: C checks for free.");
+        assert_eq!(price_copy(1, 2.0), "Call costs 1 chip / 0.5 BB.");
+        assert_eq!(price_copy(6, 2.0), "Call costs 6 chips / 3.0 BB.");
     }
 }
